@@ -15,6 +15,7 @@ from notifications import (  # noqa: E402
     STATUS_ID,
     FailureMonitor,
     Notice,
+    NotificationPriorities,
     NotificationWorker,
     NtfyClient,
     Reading,
@@ -96,6 +97,60 @@ class NotificationTests(unittest.TestCase):
         )
         self.assertEqual(custom.interval_seconds, 600)
         self.assertEqual(custom.client.click_url, "https://example.invalid")
+
+    def test_priority_config_defaults_and_invalid_values(self):
+        defaults = NotificationPriorities()
+        worker = create_worker({}, 60, environ=ENV)
+        self.assertEqual(worker.priorities, defaults)
+        with patch("builtins.print") as log:
+            worker = create_worker(
+                {"priority": {
+                    "periodic": "min", "startup": True, "sensor_failure": 0,
+                    "storage_failure": "secret-invalid-value", "recovery": 4,
+                }},
+                60, environ=ENV,
+            )
+        self.assertEqual(
+            worker.priorities,
+            NotificationPriorities(periodic="min", recovery="high"),
+        )
+        self.assertEqual(log.call_count, 3)
+        self.assertNotIn("secret-invalid-value", str(log.call_args_list))
+        with patch("builtins.print") as log:
+            worker = create_worker({"priority": "wrong-table"}, 60, environ=ENV)
+        self.assertEqual(worker.priorities, defaults)
+        self.assertEqual(log.call_count, 1)
+
+    def test_configured_priorities_are_used_for_each_published_notice(self):
+        worker = create_worker(
+            {
+                "priority": {
+                    "periodic": 1, "startup": "default", "sensor_failure": 2,
+                    "storage_failure": "urgent", "recovery": 4,
+                },
+                "sensor_failure_threshold": 1,
+                "storage_failure_threshold": 1,
+                "recovery_threshold": 1,
+            },
+            60, environ=ENV,
+        )
+        worker.observe(False, None, None)
+        worker.observe(True, False, None)
+        worker.observe(True, True, READING)
+        with (
+            patch("notifications.time.time", return_value=NOW),
+            patch.object(worker.wake, "wait", side_effect=StopIteration),
+            patch.object(worker.client.opener, "open") as send,
+        ):
+            with self.assertRaises(StopIteration):
+                worker._run()
+        requests = [call.args[0] for call in send.call_args_list]
+        self.assertEqual(
+            [request.get_header("Priority") for request in requests],
+            ["default", "min", "low", "high", "max", "high"],
+        )
+        self.assertEqual(requests[1].get_header("Sequence-id"), STATUS_ID)
+        self.assertEqual(worker.status(NOW).priority, "min")
 
     def test_publish_headers_and_unicode(self):
         client = NtfyClient(ENV["NTFY_URL"], ENV["NTFY_TOKEN"], DEFAULT_CLICK)
@@ -184,7 +239,7 @@ class NotificationTests(unittest.TestCase):
             patch("notifications.time.time", side_effect=[
                 NOW - 1, NOW + 3600 + 1, NOW + 3600 + 2,
             ]),
-            patch.object(worker.events, "get", side_effect=StopIteration),
+            patch.object(worker.wake, "wait", side_effect=StopIteration),
         ):
             with self.assertRaises(StopIteration):
                 worker._run()
@@ -194,6 +249,53 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(notices[1].sequence_id, STATUS_ID)
         self.assertEqual(notices[1].body, "13:30 測定")
         self.assertEqual(notices[1].title, "🍃 24.0°C　💧 55.0%")
+
+    def test_first_success_reports_once_without_changing_schedule(self):
+        client = Mock()
+        old = Reading(int((NOW - 3600) * 1000), 19, 45)
+        worker = NotificationWorker(client, 1800, 60, 5, 3, 3, initial_reading=old)
+        first = Reading(int((NOW - 59) * 1000), 23.5, 52.4)
+        second = Reading(int((NOW - 57) * 1000), 24, 53)
+
+        def observe_and_wake():
+            worker.observe(False, None, None)  # Sensor failure: no initial report.
+
+        def storage_failed():
+            worker.observe(True, False, None)  # Unpersisted value: no initial report.
+
+        def first_success():
+            worker.observe(True, True, first)
+            self.assertTrue(worker.wake.is_set())
+
+        def second_success():
+            worker.observe(True, True, second)
+            self.assertFalse(worker.wake.is_set())  # Not another immediate report.
+
+        waits = iter((observe_and_wake, storage_failed, first_success, second_success, lambda: None))
+
+        def wait(**kwargs):
+            next(waits)()
+
+        with (
+            patch("notifications.time.time", side_effect=[
+                NOW - 62,  # Startup
+                NOW - 62, NOW - 61, NOW - 60,  # Wait for first successful sample
+                NOW - 59,  # Send initial status
+                NOW - 58, NOW - 57,  # Another successful sample, still no report
+                NOW,  # Scheduled boundary
+                NOW + 1,  # Wait until next interval (stop test)
+            ]),
+            patch.object(worker.wake, "wait", side_effect=wait),
+        ):
+            with self.assertRaises(StopIteration):
+                worker._run()
+        notices = [call.args[0] for call in client.publish.call_args_list]
+        self.assertEqual(len(notices), 3)
+        self.assertIn("起動", notices[0].title)
+        self.assertEqual([n.sequence_id for n in notices[1:]], [STATUS_ID, STATUS_ID])
+        self.assertEqual([n.priority for n in notices[1:]], ["low", "low"])
+        self.assertEqual([n.title for n in notices[1:]], [first.title, second.title])
+        self.assertEqual([n.body for n in notices[1:]], ["12:29 測定", "12:29 測定"])
 
     def test_auth_error_is_not_retried(self):
         client = Mock()
