@@ -10,6 +10,7 @@ const assets = [
   ["stats.html", "stats.html"],
   ["app.css", "static/app.css"],
   ["monitor.js", "static/monitor.js"],
+  ["monitor-utils.mjs", "static/monitor-utils.mjs"],
   ["comfort.mjs", "static/comfort.mjs"],
   ["stats.js", "static/stats.js"],
   ["stats-utils.mjs", "static/stats-utils.mjs"],

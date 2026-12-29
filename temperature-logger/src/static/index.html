@@ -11,7 +11,7 @@
   <body>
     <main class="monitor-page">
       <header class="site-header">
-        <a class="brand" href="/">温湿度モニター</a>
+        <a class="brand" href="/"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14.5V5a3 3 0 0 1 6 0v9.5a5 5 0 1 1-6 0Z"/><path d="M12 9v9"/><circle cx="12" cy="18" r="1.4"/></svg> 温湿度モニター</a>
         <nav class="nav" aria-label="ページ">
           <a href="/" aria-current="page">現在の温湿度</a>
           <a href="/stats">統計・履歴</a>
@@ -19,77 +19,50 @@
         <div class="current-status" id="currentStatus" data-state="unknown" role="status">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="statusLabel">測定値を確認中</span>
-          <span class="measured-at" id="measuredAt">最終測定：—</span>
         </div>
       </header>
 
       <section class="current-values" aria-label="現在の温湿度">
         <article class="metric-temperature">
-          <div>
-            <h1 class="metric-label">現在の気温</h1>
+          <svg class="metric-sparkline" id="temperatureSpark" viewBox="0 0 320 100" preserveAspectRatio="none" aria-hidden="true"></svg>
+          <div class="metric-content">
+            <h2 class="metric-label"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14.5V5a3 3 0 0 1 6 0v9.5a5 5 0 1 1-6 0Z"/><path d="M12 9v9"/><circle cx="12" cy="18" r="1.4"/></svg> 現在の気温</h2>
             <p class="metric-value"><span id="temperatureValue">—</span><small>℃</small></p>
+            <div class="metric-change" id="temperatureChange" hidden><strong id="temperatureDelta"></strong><span>（1時間前比）</span></div>
           </div>
         </article>
         <article class="metric-humidity">
-          <div>
-            <h2 class="metric-label">現在の湿度</h2>
+          <svg class="metric-sparkline" id="humiditySpark" viewBox="0 0 320 100" preserveAspectRatio="none" aria-hidden="true"></svg>
+          <div class="metric-content">
+            <h2 class="metric-label"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C9 7 5 10 5 15a7 7 0 0 0 14 0c0-5-4-8-7-13Z"/><path d="M8 15a4 4 0 0 0 4 4"/></svg> 現在の湿度</h2>
             <p class="metric-value"><span id="humidityValue">—</span><small>%</small></p>
+            <div class="metric-change" id="humidityChange" hidden><strong id="humidityDelta"></strong><span>（1時間前比）</span></div>
           </div>
         </article>
       </section>
+      <section class="comfort-summary" id="comfortSummary" aria-label="不快指数と最終測定">
+        <div class="comfort-current">
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3C9 3 3 7 4 15c1 5 8 5 12 1 4-4 5-13 5-13ZM3 21 16 8"/></svg>
+          <span>不快指数</span><strong id="comfortValue">—</strong>
+          <span class="comfort-badge" id="comfortLabel">—</span>
+        </div>
+        <div class="measurement-time"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg><span>最終測定</span><time id="measuredAt">—</time></div>
+      </section>
 
-      <p class="notice" id="notice" role="alert" hidden></p>
-      <details class="error-details" id="errorDetails" hidden>
-        <summary>測定・保存エラーの詳細</summary>
-        <p id="errorValue"></p>
-      </details>
-
-      <section class="monitor-analysis" aria-label="最近の温湿度の可視化">
-        <section class="trend-panel" aria-labelledby="historyTitle">
-          <header class="panel-header">
-            <h2 id="historyTitle">過去の推移</h2>
-            <div class="button-group range-controls" role="group" aria-label="3つのグラフに共通の表示期間">
-              <button type="button" data-range="1h">1h</button>
-              <button type="button" data-range="6h">6h</button>
-              <button type="button" data-range="24h">24h</button>
-              <button type="button" data-range="7d">7d</button>
-            </div>
-          </header>
-          <div class="trend-stack">
-            <section class="chart-section temperature" aria-labelledby="temperatureTitle">
-              <h3 id="temperatureTitle">気温 <span class="muted">（℃）</span></h3>
-              <div class="chart-area"><canvas id="temperatureChart" role="img" aria-label="気温の推移と同時刻の不快指数の背景色"></canvas></div>
-            </section>
-            <section class="chart-section humidity" aria-labelledby="humidityTitle">
-              <h3 id="humidityTitle">湿度 <span class="muted">（%）</span></h3>
-              <div class="chart-area"><canvas id="humidityChart" role="img" aria-label="湿度の推移と同時刻の不快指数の背景色"></canvas></div>
-            </section>
+      <section class="trend-panel" aria-labelledby="historyTitle">
+        <header class="panel-header">
+          <h2 id="historyTitle"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 17 6-6 4 4 8-9"/></svg> 温湿度の推移</h2>
+          <div class="button-group range-controls" role="group" aria-label="表示期間">
+            <button type="button" data-range="1h">1h</button>
+            <button type="button" data-range="6h">6h</button>
+            <button type="button" data-range="24h">24h</button>
+            <button type="button" data-range="7d">7d</button>
           </div>
-          <p class="chart-message" id="chartMessage" role="status" hidden></p>
-        </section>
-
-        <section class="phase-panel" aria-labelledby="phaseTitle">
-          <header class="panel-header">
-            <h2 id="phaseTitle">気温 × 湿度</h2>
-            <span class="panel-subtitle">時間順の軌跡</span>
-          </header>
-          <div class="phase-chart-area">
-            <canvas id="phaseChart" role="img" aria-label="気温を横軸，湿度を縦軸とした変化の軌跡と不快指数の等値領域"></canvas>
-          </div>
-          <div class="phase-legend">
-            <span>過去</span><span class="age-gradient" aria-hidden="true"></span><span>最新</span>
-            <span class="phase-info" id="phaseInfo">—</span>
-          </div>
-          <div class="phase-timeline" aria-label="軌跡の時間を選択">
-            <div class="timeline-detail">
-              <time id="selectedTime">—</time>
-              <output id="selectedMetrics" for="timeScrubber">—</output>
-            </div>
-            <input type="range" id="timeScrubber" min="0" max="1" step="any"
-              value="1" disabled aria-label="軌跡の日時を選択" />
-            <div class="timeline-ticks" id="timelineTicks" aria-hidden="true"></div>
-          </div>
-        </section>
+        </header>
+        <div class="axis-headings" aria-hidden="true"><span>気温（℃）</span><span>湿度（%）</span></div>
+        <div class="chart-area"><canvas id="trendChart" role="img" aria-label="左軸に気温、右軸に湿度、横軸に時刻を表示する推移グラフ"></canvas></div>
+        <p class="chart-message" id="chartMessage" role="status" hidden></p>
+        <div class="trend-legend"><span>気温</span><span>湿度</span></div>
       </section>
 
       <footer class="monitor-footer">
