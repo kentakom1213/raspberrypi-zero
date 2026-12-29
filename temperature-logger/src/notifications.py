@@ -13,7 +13,9 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from environment_alerts import BoundaryRateLimiter, EnvironmentAlert, EnvironmentDetector
+from environment_alerts import (
+    BoundaryRateLimiter, EnvironmentAlert, EnvironmentDetector, crossing_label,
+)
 
 
 JST = ZoneInfo("Asia/Tokyo")
@@ -107,6 +109,7 @@ class Notice:
     priority: str
     sequence_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     retry: bool = False
+    log_label: str = "notification"
 
 
 def format_boundaries(boundaries, unit):
@@ -139,6 +142,7 @@ def environment_notice(alert, priorities):
     return Notice(
         "　".join(titles), "\n".join(bodies), max(levels, key=PRIORITY_NAMES.index),
         retry=True,
+        log_label="alert " + "; ".join(map(crossing_label, alert.crossings)),
     )
 
 
@@ -155,7 +159,7 @@ def periodic_notice(reading, latest_ok, now, max_age_seconds, priority="low"):
         body = "正常な測定値がありません"
         if reading is not None:
             body = f"最終正常測定: {reading.measured_at:%m/%d %H:%M}\n{reading.title}"
-    return Notice(title, body, priority, STATUS_ID)
+    return Notice(title, body, priority, STATUS_ID, log_label="periodic status")
 
 
 def next_report_at(now, interval_seconds):
@@ -262,27 +266,42 @@ class NotificationWorker:
         self.wake = threading.Event()
 
     def start(self):
+        detector = self.environment_detector
+        temperature = detector is not None and detector.temperature is not None
+        discomfort = detector is not None and detector.discomfort is not None
+        print(
+            f"ntfy: publisher started interval={self.interval_seconds}s "
+            f"temperature_alert={'enabled' if temperature else 'disabled'} "
+            f"discomfort_alert={'enabled' if discomfort else 'disabled'}", flush=True,
+        )
         threading.Thread(target=self._run, name="ntfy-publisher", daemon=True).start()
 
-    def _enqueue_transition(self, label, transition, failure_priority):
+    def _enqueue_transition(self, label, metric, transition, failure_priority):
         if transition == "failed":
             notice = Notice(
-                f"⚠️ {label}異常", "連続失敗を検知しました", failure_priority, retry=True
+                f"⚠️ {label}異常", "連続失敗を検知しました", failure_priority, retry=True,
+                log_label=f"{metric} failure",
             )
         elif transition == "recovered":
             notice = Notice(
-                f"✅ {label}復旧", "正常動作に戻りました", self.priorities.recovery, retry=True
+                f"✅ {label}復旧", "正常動作に戻りました", self.priorities.recovery, retry=True,
+                log_label=f"{metric} recovery",
             )
         else:
             return
         self._enqueue(notice)
 
     def _enqueue(self, notice):
+        label = (
+            "alert " + "; ".join(map(crossing_label, notice.crossings))
+            if isinstance(notice, EnvironmentAlert) else notice.log_label
+        )
+        print(f"ntfy: detected {label}", flush=True)
         try:
             self.events.put_nowait(notice)
             self.wake.set()
         except queue.Full:
-            print("ntfy: event queue full; dropping notification", flush=True)
+            print(f"ntfy: dropped {label} reason=queue_full", flush=True)
 
     def observe(self, sensor_ok, storage_ok, reading):
         with self.lock:
@@ -296,12 +315,12 @@ class NotificationWorker:
                     self.initial_report_pending = True
                     self.wake.set()
             self._enqueue_transition(
-                "センサー", self.sensor.observe(sensor_ok), self.priorities.sensor_failure
+                "センサー", "sensor", self.sensor.observe(sensor_ok), self.priorities.sensor_failure
             )
             # When the sensor fails, there is no DB write to evaluate.
             if storage_ok is not None:
                 self._enqueue_transition(
-                    "記録", self.storage.observe(storage_ok), self.priorities.storage_failure
+                    "記録", "storage", self.storage.observe(storage_ok), self.priorities.storage_failure
                 )
 
             if self.environment_detector is not None:
@@ -321,16 +340,26 @@ class NotificationWorker:
         for attempt in range(2 if notice.retry else 1):
             try:
                 self.client.publish(notice)
+                print(
+                    f"ntfy: sent {notice.log_label} priority={notice.priority} "
+                    f"attempt={attempt + 1}", flush=True,
+                )
                 return
             except HTTPError as error:
-                print(f"ntfy: HTTP {error.code}", flush=True)
+                print(
+                    f"ntfy: publish failed {notice.log_label} "
+                    f"HTTP {error.code} attempt={attempt + 1}", flush=True,
+                )
                 retryable = error.code >= 500 or error.code in (408, 429)
                 error.close()
                 if not retryable:
                     return
             except Exception as error:
                 # Deliberately omit exception text, URLs, headers and tokens.
-                print(f"ntfy: publish failed ({type(error).__name__})", flush=True)
+                print(
+                    f"ntfy: publish failed {notice.log_label} "
+                    f"({type(error).__name__}) attempt={attempt + 1}", flush=True,
+                )
             if notice.retry and attempt == 0:
                 time.sleep(1)
 
@@ -345,7 +374,8 @@ class NotificationWorker:
     def _run(self):
         next_report = next_report_at(time.time(), self.interval_seconds)
         self._send(Notice(
-            "temperature-logger 起動", "計測サービスを起動しました", self.priorities.startup
+            "temperature-logger 起動", "計測サービスを起動しました", self.priorities.startup,
+            log_label="startup",
         ))
         while True:
             # Clear before checking state/queue so a concurrent observe() can't
@@ -387,12 +417,12 @@ def create_worker(config, measurement_interval_seconds, initial_reading=None, en
         print("ntfy: invalid notification config; disabled", flush=True)
         return None
     if config.get("enabled", True) is False:
+        print("ntfy: disabled by configuration", flush=True)
         return None
     url = environ.get("NTFY_URL", "").strip()
     token = environ.get("NTFY_TOKEN", "").strip()
     if not url or not token:
-        if url or token:
-            print("ntfy: incomplete configuration; disabled", flush=True)
+        print("ntfy: missing configuration; disabled", flush=True)
         return None
     try:
         interval = config.get("interval_seconds", 1800)

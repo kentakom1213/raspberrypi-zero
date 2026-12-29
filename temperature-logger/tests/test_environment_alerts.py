@@ -41,6 +41,27 @@ def crossing(metric, rising, boundaries, value=25.6):
 
 
 class BoundaryMonitorTests(unittest.TestCase):
+    def test_twenty_degree_drop_depends_on_confirmed_baseline(self):
+        # A brief 20.5°C excursion must not establish a new upper band.
+        temperatures = [20.4, 20.5, 20.4, 20.5, 20.4, 20.0,
+                        18.7, 17.8, 17.3, 17.0, 16.8, 16.7, 16.6]
+        for baseline in (19.8, 20.4):
+            with self.subTest(baseline=baseline), patch("builtins.print") as log:
+                tracker = monitor()
+                tracker.observe(baseline, 0)
+                changes = []
+                for i, value in enumerate(temperatures, 1):
+                    changes.extend(tracker.observe(value, i * 60))
+                messages = "\n".join(call.args[0] for call in log.call_args_list)
+                self.assertIn(f"baseline temperature value={baseline}", messages)
+                if baseline < 20:
+                    self.assertEqual(changes, [])
+                    self.assertIn("pending temperature direction=up boundaries=20", messages)
+                    self.assertIn("cancelled temperature direction=up boundaries=20", messages)
+                else:
+                    self.assertEqual(changes, [crossing("temperature", False, (20,), 16.7)])
+                    self.assertIn("pending temperature direction=down boundaries=20", messages)
+
     def test_initial_baseline_hysteresis_and_duration(self):
         tracker = monitor()
         self.assertEqual(tracker.observe(24, 0), ())
@@ -300,13 +321,39 @@ class EnvironmentIntegrationTests(unittest.TestCase):
         alert = EnvironmentAlert((crossing("temperature", True, (25,)),))
         with patch("notifications.time.monotonic", return_value=60), patch(
             "notifications.time.sleep"
-        ), patch("builtins.print"):
+        ), patch("builtins.print") as log:
             for _ in range(4):
                 worker._publish_event(alert)
         notices = [call.args[0] for call in worker.client.publish.call_args_list]
         self.assertEqual(len(notices), 4)
         self.assertEqual(notices[0].sequence_id, notices[1].sequence_id)
         self.assertEqual(len({n.sequence_id for n in notices}), 3)
+        messages = [call.args[0] for call in log.call_args_list]
+        self.assertEqual(sum(msg.startswith("ntfy: sent alert") for msg in messages), 3)
+        self.assertIn("ntfy: suppressed temperature direction=up boundaries=25", messages[-1])
+        self.assertIn("attempt=2", messages[1])
+        self.assertNotIn("test-token", "\n".join(messages))
+        self.assertNotIn("offline", "\n".join(messages))
+
+    def test_logs_detected_and_partially_suppressed_alert(self):
+        worker = create_worker({
+            "temperature_alert": {"duration_seconds": 0, "max_per_boundary_per_hour": 1},
+            "discomfort_alert": {"enabled": False},
+        }, 60, environ={
+            "NTFY_URL": "http://ntfy.invalid/raspi-zero", "NTFY_TOKEN": "test-token",
+        })
+        worker.client = Mock()
+        with patch("builtins.print") as log:
+            for now, value in enumerate((24, 26, 24, 31)):
+                with patch("notifications.time.monotonic", return_value=now * 60):
+                    worker.observe(True, True, reading(value))
+                    while not worker.events.empty():
+                        worker._publish_event(worker.events.get_nowait())
+        messages = "\n".join(call.args[0] for call in log.call_args_list)
+        self.assertIn("detected alert temperature direction=up boundaries=25,30", messages)
+        self.assertIn("suppressed temperature direction=up boundaries=25 ", messages)
+        self.assertIn("sent alert temperature direction=up boundaries=30 ", messages)
+        self.assertEqual(worker.client.publish.call_count, 2)
 
 
 if __name__ == "__main__":

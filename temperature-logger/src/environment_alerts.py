@@ -8,6 +8,12 @@ from dataclasses import dataclass, replace
 HOUR_SECONDS = 3600
 
 
+def log_boundaries(boundaries):
+    if len(boundaries) > 6:
+        return f"{boundaries[0]:g}..{boundaries[-1]:g} ({len(boundaries)} boundaries)"
+    return ",".join(f"{boundary:g}" for boundary in boundaries)
+
+
 def discomfort_index(temperature, humidity):
     # Same formula as src/static/comfort.mjs (reference index, not WBGT).
     return 0.81 * temperature + 0.01 * humidity * (0.99 * temperature - 14.3) + 46.3
@@ -73,6 +79,14 @@ class EnvironmentAlert:
     crossings: tuple[Crossing, ...]
 
 
+def crossing_label(crossing):
+    direction = "up" if crossing.rising else "down"
+    return (
+        f"{crossing.metric} direction={direction} "
+        f"boundaries={log_boundaries(crossing.boundaries)} value={crossing.value:.1f}"
+    )
+
+
 class BoundaryMonitor:
     """Confirm each crossing independently, using a symmetric hysteresis."""
 
@@ -98,6 +112,15 @@ class BoundaryMonitor:
 
     def _reset_pending(self):
         if self.states is not None:
+            pending = [
+                boundary for boundary, state in zip(self.boundaries, self.states)
+                if state.pending_since is not None
+            ]
+            if pending:
+                print(
+                    f"ntfy: cancelled {self.metric} boundaries={log_boundaries(pending)} "
+                    "reason=measurement_gap", flush=True,
+                )
             for state in self.states:
                 state.pending_since = None
 
@@ -110,11 +133,19 @@ class BoundaryMonitor:
             # Establish the baseline from the first live reading without alerts.
             self.states = [BoundaryState(value >= boundary) for boundary in self.boundaries]
             self.last_sample = now
+            lower = max((b for b in self.boundaries if b <= value), default=None)
+            upper = min((b for b in self.boundaries if b > value), default=None)
+            print(
+                f"ntfy: baseline {self.metric} value={value:.1f} "
+                f"lower={lower} upper={upper} hysteresis={self.settings.hysteresis:g} "
+                f"duration={self.settings.duration_seconds}s", flush=True,
+            )
             return ()
         if self.last_sample is None or not 0 <= now - self.last_sample < self.max_gap_seconds:
             self._reset_pending()
         self.last_sample = now
         up, down = [], []
+        pending, cancelled = {True: [], False: []}, {True: [], False: []}
         h = self.settings.hysteresis
         for boundary, state in zip(self.boundaries, self.states):
             if state.above:
@@ -123,10 +154,14 @@ class BoundaryMonitor:
             else:
                 crossed = value >= boundary + h
             if not crossed:
+                if state.pending_since is not None:
+                    cancelled[not state.above].append(boundary)
                 state.pending_since = None
                 continue
             if state.pending_since is None:
                 state.pending_since = now
+                if self.settings.duration_seconds > 0:
+                    pending[not state.above].append(boundary)
             if now - state.pending_since < self.settings.duration_seconds:
                 continue
             state.above = not state.above
@@ -136,6 +171,14 @@ class BoundaryMonitor:
             elif not self.upward_only:
                 down.append(boundary)
             # Silent downward DI crossings still re-arm subsequent increases.
+        for action, groups in (("pending", pending), ("cancelled", cancelled)):
+            for rising, boundaries in groups.items():
+                if boundaries:
+                    change = Crossing(
+                        self.metric, rising, value, tuple(boundaries),
+                        self.settings.max_per_boundary_per_hour,
+                    )
+                    print(f"ntfy: {action} {crossing_label(change)}", flush=True)
         return tuple(
             Crossing(self.metric, rising, value, tuple(boundaries),
                      self.settings.max_per_boundary_per_hour)
@@ -211,12 +254,21 @@ class BoundaryRateLimiter:
         allowed = []
         for crossing in alert.crossings:
             boundaries = []
+            suppressed = []
             for boundary in crossing.boundaries:
                 # The direction is deliberately not part of the key.
                 times = self.history.setdefault((crossing.metric, boundary), deque())
                 if len(times) < crossing.limit:
                     times.append(now)
                     boundaries.append(boundary)
+                else:
+                    suppressed.append(boundary)
+            if suppressed:
+                skipped = replace(crossing, boundaries=tuple(suppressed))
+                print(
+                    f"ntfy: suppressed {crossing_label(skipped)} "
+                    f"reason=rate_limit limit={crossing.limit}/h", flush=True,
+                )
             if boundaries:
                 allowed.append(replace(crossing, boundaries=tuple(boundaries)))
         # Excess crossings are discarded, never delayed for a later retry.

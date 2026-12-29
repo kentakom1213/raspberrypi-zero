@@ -307,6 +307,15 @@ class NotificationTests(unittest.TestCase):
             worker._send(Notice("warning", "error", "high", retry=True))
         self.assertEqual(client.publish.call_count, 1)
         self.assertNotIn("private token", str(log.call_args_list))
+        self.assertIn("HTTP 401 attempt=1", str(log.call_args_list))
+
+    def test_success_logs_periodic_kind_without_credentials_or_message(self):
+        client = Mock()
+        worker = NotificationWorker(client, 1800, 60, 1, 1, 1)
+        notice = periodic_notice(READING, True, NOW, 180)
+        with patch("builtins.print") as log:
+            worker._send(notice)
+        log.assert_called_once_with("ntfy: sent periodic status priority=low attempt=1", flush=True)
 
 
 if __name__ == "__main__":
