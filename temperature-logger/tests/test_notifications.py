@@ -15,6 +15,7 @@ from notifications import (  # noqa: E402
     STATUS_ID,
     FailureMonitor,
     Notice,
+    NotificationPriorities,
     NotificationWorker,
     NtfyClient,
     Reading,
@@ -96,6 +97,60 @@ class NotificationTests(unittest.TestCase):
         )
         self.assertEqual(custom.interval_seconds, 600)
         self.assertEqual(custom.client.click_url, "https://example.invalid")
+
+    def test_priority_config_defaults_and_invalid_values(self):
+        defaults = NotificationPriorities()
+        worker = create_worker({}, 60, environ=ENV)
+        self.assertEqual(worker.priorities, defaults)
+        with patch("builtins.print") as log:
+            worker = create_worker(
+                {"priority": {
+                    "periodic": "min", "startup": True, "sensor_failure": 0,
+                    "storage_failure": "secret-invalid-value", "recovery": 4,
+                }},
+                60, environ=ENV,
+            )
+        self.assertEqual(
+            worker.priorities,
+            NotificationPriorities(periodic="min", recovery="high"),
+        )
+        self.assertEqual(log.call_count, 3)
+        self.assertNotIn("secret-invalid-value", str(log.call_args_list))
+        with patch("builtins.print") as log:
+            worker = create_worker({"priority": "wrong-table"}, 60, environ=ENV)
+        self.assertEqual(worker.priorities, defaults)
+        self.assertEqual(log.call_count, 1)
+
+    def test_configured_priorities_are_used_for_each_published_notice(self):
+        worker = create_worker(
+            {
+                "priority": {
+                    "periodic": 1, "startup": "default", "sensor_failure": 2,
+                    "storage_failure": "urgent", "recovery": 4,
+                },
+                "sensor_failure_threshold": 1,
+                "storage_failure_threshold": 1,
+                "recovery_threshold": 1,
+            },
+            60, environ=ENV,
+        )
+        worker.observe(False, None, None)
+        worker.observe(True, False, None)
+        worker.observe(True, True, READING)
+        with (
+            patch("notifications.time.time", return_value=NOW),
+            patch.object(worker.wake, "wait", side_effect=StopIteration),
+            patch.object(worker.client.opener, "open") as send,
+        ):
+            with self.assertRaises(StopIteration):
+                worker._run()
+        requests = [call.args[0] for call in send.call_args_list]
+        self.assertEqual(
+            [request.get_header("Priority") for request in requests],
+            ["default", "min", "low", "high", "max", "high"],
+        )
+        self.assertEqual(requests[1].get_header("Sequence-id"), STATUS_ID)
+        self.assertEqual(worker.status(NOW).priority, "min")
 
     def test_publish_headers_and_unicode(self):
         client = NtfyClient(ENV["NTFY_URL"], ENV["NTFY_TOKEN"], DEFAULT_CLICK)

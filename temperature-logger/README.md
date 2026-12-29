@@ -15,7 +15,7 @@ NTFY_TOKEN=<write-only-token>
 
 `.env` は Git の管理対象外です．ファイルの権限は `chmod 600 .env` とし，信頼できる LAN 内で HTTP を使用してください（トークンは通信上暗号化されません）．HTTPS の URL も利用できます．URL またはトークンが未設定の場合，あるいは `config.toml` の `[notification].enabled` が `false` の場合，通知は無効になり，測定・SQLite 保存・API は通常どおり動作します．
 
-| 通知 | 優先度 | 条件 |
+| 通知 | 既定の優先度 | 条件 |
 | --- | --- | --- |
 | 起動 | `low` | ロガー起動時 |
 | 定期報告 | `low` | 起動後最初の測定・保存成功時，および既定で毎時00分・30分（JST，夜間も継続） |
@@ -30,6 +30,19 @@ NTFY_TOKEN=<write-only-token>
 絵文字の区間は下限を含み上限を含みません．気温は 5°C 未満 🥶，5〜15°C ❄️，15〜20°C 🌥️，20〜26°C 🍃，26〜30°C ☀️，30〜35°C 🥵，35°C 以上 🔥．湿度は 30% 未満 🐪，30〜40% 🌵，40〜60% 💧，60〜80% 💦，80% 以上 🌊 です．
 
 `[notification]` の `interval_seconds`（既定1800），`dashboard_url`，`sensor_failure_threshold`，`storage_failure_threshold`，`recovery_threshold` で設定を変更できます．計測ループから独立した1本のワーカースレッドで送信し，タイムアウトは5秒です．定期報告の再送・過去分の一括送信はなく，障害・復旧通知のみ一時的な通信エラー時に最大1回再試行します．送信エラーはログに記録し，`/health` の測定・記録エラーには混ぜません．
+
+通知の優先度は `[notification.priority]` で種類ごとに変更できます（初回の測定報告も `periodic` を使用します）．
+
+```toml
+[notification.priority]
+periodic = "low"
+startup = "low"
+sensor_failure = "high"
+storage_failure = "high"
+recovery = "default"
+```
+
+`min`（1），`low`（2），`default`（3），`high`（4），`max`（5）の名前または整数を指定できます（`urgent` は `max` の別名）．未指定の項目は既定値を使用します．不正な値はログで警告し，その項目のみ既定値に戻します．通知の頻度や障害検知条件は優先度に影響されません．
 
 設定を反映するには `temperature-logger.service` を再起動してください．起動通知と次の定期報告を受信できることを確認します．
 

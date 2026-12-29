@@ -19,6 +19,46 @@ STATUS_ID = "temperature-status"
 DEFAULT_CLICK = "https://temp.pwll.dev"
 TIMEOUT_SECONDS = 5
 QUEUE_LIMIT = 16
+PRIORITY_NAMES = ("min", "low", "default", "high", "max")
+
+
+def normalize_priority(value):
+    """Accept ntfy priority names or TOML integers 1 through 5."""
+    if type(value) is int and 1 <= value <= 5:
+        return PRIORITY_NAMES[value - 1]
+    if isinstance(value, str):
+        if value == "urgent":
+            return "max"
+        if value in PRIORITY_NAMES:
+            return value
+    raise ValueError("invalid ntfy priority")
+
+
+@dataclass(frozen=True)
+class NotificationPriorities:
+    periodic: str = "low"
+    startup: str = "low"
+    sensor_failure: str = "high"
+    storage_failure: str = "high"
+    recovery: str = "default"
+
+    @classmethod
+    def from_config(cls, values):
+        defaults = cls()
+        if not isinstance(values, dict):
+            print("ntfy: invalid notification.priority table; using defaults", flush=True)
+            return defaults
+        resolved = {}
+        for name, default in vars(defaults).items():
+            try:
+                resolved[name] = normalize_priority(values.get(name, default))
+            except ValueError:
+                # Keep alerts operational even if one priority is mistyped.
+                print(f"ntfy: invalid notification.priority.{name}; using default", flush=True)
+                resolved[name] = default
+        if values.keys() - resolved.keys():
+            print("ntfy: unknown notification.priority key(s); ignored", flush=True)
+        return cls(**resolved)
 
 
 def temperature_emoji(value):
@@ -65,7 +105,7 @@ class Notice:
     retry: bool = False
 
 
-def periodic_notice(reading, latest_ok, now, max_age_seconds):
+def periodic_notice(reading, latest_ok, now, max_age_seconds, priority="low"):
     fresh = (
         reading is not None and latest_ok
         and 0 <= now - reading.measured_at_ms / 1000 < max_age_seconds
@@ -78,7 +118,7 @@ def periodic_notice(reading, latest_ok, now, max_age_seconds):
         body = "正常な測定値がありません"
         if reading is not None:
             body = f"最終正常測定: {reading.measured_at:%m/%d %H:%M}\n{reading.title}"
-    return Notice(title, body, "low", STATUS_ID)
+    return Notice(title, body, priority, STATUS_ID)
 
 
 def next_report_at(now, interval_seconds):
@@ -166,9 +206,10 @@ class NotificationWorker:
     def __init__(
         self, client, interval_seconds, measurement_interval_seconds,
         sensor_failure_threshold, storage_failure_threshold, recovery_threshold,
-        initial_reading=None,
+        initial_reading=None, priorities=None,
     ):
         self.client = client
+        self.priorities = priorities or NotificationPriorities()
         self.interval_seconds = interval_seconds
         self.max_age_seconds = 3 * measurement_interval_seconds
         self.sensor = FailureMonitor(sensor_failure_threshold, recovery_threshold)
@@ -184,11 +225,15 @@ class NotificationWorker:
     def start(self):
         threading.Thread(target=self._run, name="ntfy-publisher", daemon=True).start()
 
-    def _enqueue_transition(self, label, transition):
+    def _enqueue_transition(self, label, transition, failure_priority):
         if transition == "failed":
-            notice = Notice(f"⚠️ {label}異常", "連続失敗を検知しました", "high", retry=True)
+            notice = Notice(
+                f"⚠️ {label}異常", "連続失敗を検知しました", failure_priority, retry=True
+            )
         elif transition == "recovered":
-            notice = Notice(f"✅ {label}復旧", "正常動作に戻りました", "default", retry=True)
+            notice = Notice(
+                f"✅ {label}復旧", "正常動作に戻りました", self.priorities.recovery, retry=True
+            )
         else:
             return
         try:
@@ -208,14 +253,20 @@ class NotificationWorker:
                     self.first_success_seen = True
                     self.initial_report_pending = True
                     self.wake.set()
-            self._enqueue_transition("センサー", self.sensor.observe(sensor_ok))
+            self._enqueue_transition(
+                "センサー", self.sensor.observe(sensor_ok), self.priorities.sensor_failure
+            )
             # When the sensor fails, there is no DB write to evaluate.
             if storage_ok is not None:
-                self._enqueue_transition("記録", self.storage.observe(storage_ok))
+                self._enqueue_transition(
+                    "記録", self.storage.observe(storage_ok), self.priorities.storage_failure
+                )
 
     def status(self, now):
         with self.lock:
-            return periodic_notice(self.reading, self.latest_ok, now, self.max_age_seconds)
+            return periodic_notice(
+                self.reading, self.latest_ok, now, self.max_age_seconds, self.priorities.periodic
+            )
 
     def _send(self, notice):
         # Retry transitions once, using the same ID to avoid duplicate entries
@@ -238,7 +289,9 @@ class NotificationWorker:
 
     def _run(self):
         next_report = next_report_at(time.time(), self.interval_seconds)
-        self._send(Notice("temperature-logger 起動", "計測サービスを起動しました", "low"))
+        self._send(Notice(
+            "temperature-logger 起動", "計測サービスを起動しました", self.priorities.startup
+        ))
         while True:
             # Clear before checking state/queue so a concurrent observe() can't
             # lose a wake-up between the checks and the wait below.
@@ -254,7 +307,8 @@ class NotificationWorker:
                     # are due. Do not shift the normal wall-clock schedule.
                     self.initial_report_pending = False
                     report = periodic_notice(
-                        self.reading, self.latest_ok, now, self.max_age_seconds
+                        self.reading, self.latest_ok, now, self.max_age_seconds,
+                        self.priorities.periodic
                     )
                 else:
                     report = None
@@ -305,6 +359,7 @@ def create_worker(config, measurement_interval_seconds, initial_reading=None, en
         return NotificationWorker(
             NtfyClient(url, token, click_url), interval, measurement_interval_seconds,
             sensor_threshold, storage_threshold, recovery_threshold, initial_reading,
+            priorities=NotificationPriorities.from_config(config.get("priority", {})),
         )
     except Exception:
         print("ntfy: invalid notification config; disabled", flush=True)
