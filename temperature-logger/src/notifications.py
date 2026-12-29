@@ -176,7 +176,10 @@ class NotificationWorker:
         self.lock = threading.Lock()
         self.reading = initial_reading
         self.latest_ok = False
+        self.first_success_seen = False
+        self.initial_report_pending = False
         self.events = queue.Queue(maxsize=QUEUE_LIMIT)
+        self.wake = threading.Event()
 
     def start(self):
         threading.Thread(target=self._run, name="ntfy-publisher", daemon=True).start()
@@ -190,6 +193,7 @@ class NotificationWorker:
             return
         try:
             self.events.put_nowait(notice)
+            self.wake.set()
         except queue.Full:
             print("ntfy: event queue full; dropping notification", flush=True)
 
@@ -198,6 +202,12 @@ class NotificationWorker:
             self.latest_ok = reading is not None
             if reading is not None:
                 self.reading = reading
+                if not self.first_success_seen:
+                    # Only a live, successfully persisted reading triggers this,
+                    # not the last reading loaded from SQLite on startup.
+                    self.first_success_seen = True
+                    self.initial_report_pending = True
+                    self.wake.set()
             self._enqueue_transition("センサー", self.sensor.observe(sensor_ok))
             # When the sensor fails, there is no DB write to evaluate.
             if storage_ok is not None:
@@ -230,17 +240,33 @@ class NotificationWorker:
         next_report = next_report_at(time.time(), self.interval_seconds)
         self._send(Notice("temperature-logger 起動", "計測サービスを起動しました", "low"))
         while True:
-            now = time.time()
-            # Do not queue catch-up reports. Always use the latest sample.
-            if now >= next_report:
-                next_report = next_report_at(now, self.interval_seconds)
-                self._send(self.status(now))
+            # Clear before checking state/queue so a concurrent observe() can't
+            # lose a wake-up between the checks and the wait below.
+            self.wake.clear()
+            with self.lock:
+                now = time.time()
+                scheduled = now >= next_report
+                if scheduled:
+                    # Do not queue catch-up reports.
+                    next_report = next_report_at(now, self.interval_seconds)
+                if scheduled or self.initial_report_pending:
+                    # Coalesce an initial report and scheduled report if both
+                    # are due. Do not shift the normal wall-clock schedule.
+                    self.initial_report_pending = False
+                    report = periodic_notice(
+                        self.reading, self.latest_ok, now, self.max_age_seconds
+                    )
+                else:
+                    report = None
+            if report is not None:
+                self._send(report)
                 continue
             # Re-align after a backwards wall-clock correction, too.
             next_report = min(next_report, next_report_at(now, self.interval_seconds))
             try:
-                notice = self.events.get(timeout=min(60, next_report - now))
+                notice = self.events.get_nowait()
             except queue.Empty:
+                self.wake.wait(timeout=min(60, next_report - now))
                 continue
             self._send(notice)
 
