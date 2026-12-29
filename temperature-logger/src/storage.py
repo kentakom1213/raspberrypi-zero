@@ -77,9 +77,8 @@ def initialize(db_path):
         db.execute(
             "CREATE INDEX IF NOT EXISTS readings_time ON readings(measured_at_ms)"
         )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS readings_pending ON readings(id) WHERE ambient_sent_at_ms IS NULL"
-        )
+        # Retain the legacy column and values; no readings are queued for upload.
+        db.execute("DROP INDEX IF EXISTS readings_pending")
         db.execute(DAILY_STATS_SCHEMA)
         db.execute(HOURLY_STATS_SCHEMA)
         if not daily_existed:
@@ -104,13 +103,13 @@ def validate_values(temperature, humidity):
         raise ValueError("temperature or humidity is outside DHT22 range")
 
 
-def insert(db_path, measured_at_ms, temperature, humidity, sent=False):
+def insert(db_path, measured_at_ms, temperature, humidity):
     validate_values(temperature, humidity)
     with connect(db_path) as db:
         cursor = db.execute(
-            "INSERT INTO readings (measured_at_ms, temperature, humidity, ambient_sent_at_ms) "
-            "VALUES (?, ?, ?, ?)",
-            (measured_at_ms, temperature, humidity, measured_at_ms if sent else None),
+            "INSERT INTO readings (measured_at_ms, temperature, humidity) "
+            "VALUES (?, ?, ?)",
+            (measured_at_ms, temperature, humidity),
         )
         hour_start_ms = (
             measured_at_ms + JST_OFFSET_MS
@@ -153,25 +152,6 @@ def insert(db_path, measured_at_ms, temperature, humidity, sent=False):
             (day, temperature, temperature, temperature, humidity, humidity, humidity),
         )
         return cursor.lastrowid
-
-
-def pending(db_path, limit=60):
-    with connect(db_path) as db:
-        return db.execute(
-            "SELECT id, measured_at_ms, temperature, humidity FROM readings "
-            "WHERE ambient_sent_at_ms IS NULL ORDER BY id LIMIT ?",
-            (limit,),
-        ).fetchall()
-
-
-def mark_sent(db_path, ids, sent_at_ms):
-    if not ids:
-        return
-    with connect(db_path) as db:
-        db.executemany(
-            "UPDATE readings SET ambient_sent_at_ms = ? WHERE id = ? AND ambient_sent_at_ms IS NULL",
-            ((sent_at_ms, row_id) for row_id in ids),
-        )
 
 
 def latest(db_path, limit):

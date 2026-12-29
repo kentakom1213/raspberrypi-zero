@@ -3,7 +3,7 @@ pin = "D4"
 retries = 3
 retry_delay_seconds = 3.0
 
-[sender]
+[measurement]
 interval_seconds = 60
 
 [server]

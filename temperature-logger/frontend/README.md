@@ -94,8 +94,8 @@ deploying even the static frontend.
 ## Deployment responsibilities
 
 - Cloudflare serves the built static site and read-only API proxy.
-- Raspberry Pi continues measuring, storing SQLite data and synchronizing
-  Ambient. This change does not modify the Pi files or systemd.
+- Raspberry Pi measures and stores readings in SQLite without relying on
+  any external upload service.
 - Workers Builds deploys the frontend from `main`; Pi deployments are
   still performed separately over SSH.
 - Existing API paths and JSON formats are preserved, except that the

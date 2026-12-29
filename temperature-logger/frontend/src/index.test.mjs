@@ -72,7 +72,7 @@ test("proxies through fixed private origin and redacts errors", async () => {
   assert.equal(state.forwarded[0], "http://127.0.0.1:8000/health");
   const data = await response.json();
   assert.equal(data.temperature, 24.4);
-  assert.ok(!data.last_error.includes("/etc/secret"));
+  assert.equal(data.last_error, "測定・保存エラーが発生しています");
 });
 test("rate limit blocks requests", async () => {
   const { env } = environment();

@@ -69,8 +69,8 @@ function renderHealth(data) {
     setStatus("stale", Number.isFinite(measured) ? "測定停止の可能性" : "測定待ち");
     setNotice("最終測定から3分以上経過しています．現在値は最新ではない可能性があります．");
   } else if (data.last_error) {
-    setStatus("error", "測定・送信エラー");
-    setNotice("測定・送信に問題があります．");
+    setStatus("error", "測定・保存エラー");
+    setNotice("測定・保存に問題があります．");
   } else {
     setStatus("active", "測定中");
     setNotice("");

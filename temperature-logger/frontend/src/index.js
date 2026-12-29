@@ -192,7 +192,7 @@ export default {
     }
     // Don't expose backend/OS errors to anonymous visitors.
     if (target.pathname === "/health" && result && typeof result === "object") {
-      result.last_error = result.last_error ? "測定・送信エラーが発生しています" : null;
+      result.last_error = result.last_error ? "測定・保存エラーが発生しています" : null;
     }
     const body = JSON.stringify(result);
     if (cache && ctx?.waitUntil) {
