@@ -1,0 +1,285 @@
+"""Optional, best-effort ntfy notifications, independent of measurement I/O."""
+
+import base64
+import os
+import queue
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from zoneinfo import ZoneInfo
+
+
+JST = ZoneInfo("Asia/Tokyo")
+STATUS_ID = "temperature-status"
+DEFAULT_CLICK = "https://temp.pwll.dev"
+TIMEOUT_SECONDS = 5
+QUEUE_LIMIT = 16
+
+
+def temperature_emoji(value):
+    for bound, emoji in (
+        (5, "🥶"), (15, "❄️"), (20, "🌥️"), (26, "🍃"),
+        (30, "☀️"), (35, "🥵"),
+    ):
+        if value < bound:
+            return emoji
+    return "🔥"
+
+
+def humidity_emoji(value):
+    for bound, emoji in ((30, "🐪"), (40, "🌵"), (60, "💧"), (80, "💦")):
+        if value < bound:
+            return emoji
+    return "🌊"
+
+
+@dataclass(frozen=True)
+class Reading:
+    measured_at_ms: int
+    temperature: float
+    humidity: float
+
+    @property
+    def measured_at(self):
+        return datetime.fromtimestamp(self.measured_at_ms / 1000, JST)
+
+    @property
+    def title(self):
+        return (
+            f"{temperature_emoji(self.temperature)} {self.temperature:.1f}°C　"
+            f"{humidity_emoji(self.humidity)} {self.humidity:.1f}%"
+        )
+
+
+@dataclass(frozen=True)
+class Notice:
+    title: str
+    body: str
+    priority: str
+    sequence_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    retry: bool = False
+
+
+def periodic_notice(reading, latest_ok, now, max_age_seconds):
+    fresh = (
+        reading is not None and latest_ok
+        and 0 <= now - reading.measured_at_ms / 1000 < max_age_seconds
+    )
+    if fresh:
+        title = reading.title
+        body = f"{reading.measured_at:%H:%M} 測定"
+    else:
+        title = "⚠️ 温湿度を取得できません"
+        body = "正常な測定値がありません"
+        if reading is not None:
+            body = f"最終正常測定: {reading.measured_at:%m/%d %H:%M}\n{reading.title}"
+    return Notice(title, body, "low", STATUS_ID)
+
+
+def next_report_at(now, interval_seconds):
+    # Align to wall-clock intervals (00/30 each hour with the default).
+    return (int(now) // interval_seconds + 1) * interval_seconds
+
+
+class FailureMonitor:
+    """Emit a transition only after consecutive failures/successes."""
+
+    def __init__(self, failure_threshold, recovery_threshold):
+        self.failure_threshold = failure_threshold
+        self.recovery_threshold = recovery_threshold
+        self.failures = 0
+        self.successes = 0
+        self.active = False
+
+    def observe(self, ok):
+        if ok:
+            self.failures = 0
+            self.successes = min(self.successes + 1, self.recovery_threshold)
+            if self.active and self.successes >= self.recovery_threshold:
+                self.active = False
+                return "recovered"
+        else:
+            self.successes = 0
+            self.failures = min(self.failures + 1, self.failure_threshold)
+            if not self.active and self.failures >= self.failure_threshold:
+                self.active = True
+                return "failed"
+        return None
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        # Never forward the bearer token to a redirected host.
+        return None
+
+
+def valid_url(url):
+    try:
+        parsed = urlsplit(url)
+        # Accessing port validates its syntax and range.
+        _ = parsed.port
+        return (
+            parsed.scheme in ("http", "https") and bool(parsed.hostname)
+            and parsed.username is None and parsed.password is None
+            and not parsed.fragment and not any(c.isspace() for c in url)
+        )
+    except ValueError:
+        return False
+
+
+class NtfyClient:
+    def __init__(self, url, token, click_url):
+        self.url = url
+        self.token = token
+        self.click_url = click_url
+        # Connect directly to the configured server (typically a LAN address).
+        self.opener = build_opener(ProxyHandler({}), NoRedirect())
+
+    def publish(self, notice):
+        # HTTP headers must be ASCII. ntfy decodes RFC 2047 encoded titles.
+        title = base64.b64encode(notice.title.encode("utf-8")).decode("ascii")
+        request = Request(
+            self.url,
+            data=notice.body.encode("utf-8"),
+            headers={
+                "Authorization": "Bearer " + self.token,
+                "Title": f"=?UTF-8?B?{title}?=",
+                "Priority": notice.priority,
+                "Sequence-ID": notice.sequence_id,
+                "Click": self.click_url,
+                "Content-Type": "text/plain; charset=utf-8",
+            },
+            method="POST",
+        )
+        with self.opener.open(request, timeout=TIMEOUT_SECONDS):
+            pass
+
+
+class NotificationWorker:
+    """One publisher thread; the measurement loop only updates state/enqueues."""
+
+    def __init__(
+        self, client, interval_seconds, measurement_interval_seconds,
+        sensor_failure_threshold, storage_failure_threshold, recovery_threshold,
+        initial_reading=None,
+    ):
+        self.client = client
+        self.interval_seconds = interval_seconds
+        self.max_age_seconds = 3 * measurement_interval_seconds
+        self.sensor = FailureMonitor(sensor_failure_threshold, recovery_threshold)
+        self.storage = FailureMonitor(storage_failure_threshold, recovery_threshold)
+        self.lock = threading.Lock()
+        self.reading = initial_reading
+        self.latest_ok = False
+        self.events = queue.Queue(maxsize=QUEUE_LIMIT)
+
+    def start(self):
+        threading.Thread(target=self._run, name="ntfy-publisher", daemon=True).start()
+
+    def _enqueue_transition(self, label, transition):
+        if transition == "failed":
+            notice = Notice(f"⚠️ {label}異常", "連続失敗を検知しました", "high", retry=True)
+        elif transition == "recovered":
+            notice = Notice(f"✅ {label}復旧", "正常動作に戻りました", "default", retry=True)
+        else:
+            return
+        try:
+            self.events.put_nowait(notice)
+        except queue.Full:
+            print("ntfy: event queue full; dropping notification", flush=True)
+
+    def observe(self, sensor_ok, storage_ok, reading):
+        with self.lock:
+            self.latest_ok = reading is not None
+            if reading is not None:
+                self.reading = reading
+            self._enqueue_transition("センサー", self.sensor.observe(sensor_ok))
+            # When the sensor fails, there is no DB write to evaluate.
+            if storage_ok is not None:
+                self._enqueue_transition("記録", self.storage.observe(storage_ok))
+
+    def status(self, now):
+        with self.lock:
+            return periodic_notice(self.reading, self.latest_ok, now, self.max_age_seconds)
+
+    def _send(self, notice):
+        # Retry transitions once, using the same ID to avoid duplicate entries
+        # when a response was lost. Periodic reports and startup are best effort.
+        for attempt in range(2 if notice.retry else 1):
+            try:
+                self.client.publish(notice)
+                return
+            except HTTPError as error:
+                print(f"ntfy: HTTP {error.code}", flush=True)
+                retryable = error.code >= 500 or error.code in (408, 429)
+                error.close()
+                if not retryable:
+                    return
+            except Exception as error:
+                # Deliberately omit exception text, URLs, headers and tokens.
+                print(f"ntfy: publish failed ({type(error).__name__})", flush=True)
+            if notice.retry and attempt == 0:
+                time.sleep(1)
+
+    def _run(self):
+        next_report = next_report_at(time.time(), self.interval_seconds)
+        self._send(Notice("temperature-logger 起動", "計測サービスを起動しました", "low"))
+        while True:
+            now = time.time()
+            # Do not queue catch-up reports. Always use the latest sample.
+            if now >= next_report:
+                next_report = next_report_at(now, self.interval_seconds)
+                self._send(self.status(now))
+                continue
+            # Re-align after a backwards wall-clock correction, too.
+            next_report = min(next_report, next_report_at(now, self.interval_seconds))
+            try:
+                notice = self.events.get(timeout=min(60, next_report - now))
+            except queue.Empty:
+                continue
+            self._send(notice)
+
+
+def create_worker(config, measurement_interval_seconds, initial_reading=None, environ=None):
+    """Return None if notifications are disabled, unconfigured or invalid."""
+    environ = os.environ if environ is None else environ
+    if not isinstance(config, dict):
+        print("ntfy: invalid notification config; disabled", flush=True)
+        return None
+    if config.get("enabled", True) is False:
+        return None
+    url = environ.get("NTFY_URL", "").strip()
+    token = environ.get("NTFY_TOKEN", "").strip()
+    if not url or not token:
+        if url or token:
+            print("ntfy: incomplete configuration; disabled", flush=True)
+        return None
+    try:
+        interval = config.get("interval_seconds", 1800)
+        sensor_threshold = config.get("sensor_failure_threshold", 5)
+        storage_threshold = config.get("storage_failure_threshold", 3)
+        recovery_threshold = config.get("recovery_threshold", 3)
+        click_url = config.get("dashboard_url", DEFAULT_CLICK)
+        if any(type(value) is not int or value <= 0 for value in (
+            interval, sensor_threshold, storage_threshold, recovery_threshold
+        )):
+            raise ValueError("invalid notification interval or threshold")
+        if (
+            not valid_url(url) or not urlsplit(url).path.strip("/")
+            or not isinstance(click_url, str) or not valid_url(click_url)
+        ):
+            raise ValueError("invalid notification URL")
+        if not token.isascii() or any(not 33 <= ord(c) <= 126 for c in token):
+            raise ValueError("invalid token")
+        return NotificationWorker(
+            NtfyClient(url, token, click_url), interval, measurement_interval_seconds,
+            sensor_threshold, storage_threshold, recovery_threshold, initial_reading,
+        )
+    except Exception:
+        print("ntfy: invalid notification config; disabled", flush=True)
+        return None

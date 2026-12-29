@@ -7,7 +7,7 @@ import types
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
@@ -202,6 +202,37 @@ class ApiTests(TempDatabaseTest):
         self.assertEqual(health["temperature"], 20.0)
         self.assertIsNotNone(health["sent_at"])
         self.assertIn("sensor failed", health["last_error"])
+
+    def test_notifier_observes_sensor_and_storage_outcomes(self):
+        notifier = Mock()
+        with (
+            patch.object(self.main.sensor, "read", side_effect=[
+                OSError("read failed"), (20.0, 60.0), (21.0, 61.0)
+            ]),
+            patch.object(self.main.storage, "insert", side_effect=[
+                OSError("write failed"), None
+            ]),
+            patch.object(self.main.time, "sleep", side_effect=[None, None, StopIteration]),
+        ):
+            with self.assertRaises(StopIteration):
+                self.main.measurement_loop(notifier)
+        outcomes = [call.args for call in notifier.observe.call_args_list]
+        self.assertEqual(outcomes[:2], [(False, None, None), (True, False, None)])
+        self.assertEqual(outcomes[2][:2], (True, True))
+        self.assertEqual(outcomes[2][2].temperature, 21.0)
+        self.assertIsNone(self.client.get("/health").json["last_error"])
+
+    def test_notification_failure_does_not_change_health_or_storage(self):
+        notifier = Mock()
+        notifier.observe.side_effect = RuntimeError("notification failed")
+        with (
+            patch.object(self.main.sensor, "read", return_value=(20.0, 50.0)),
+            patch.object(self.main.time, "sleep", side_effect=StopIteration),
+        ):
+            with self.assertRaises(StopIteration):
+                self.main.measurement_loop(notifier)
+        self.assertEqual(len(storage.latest(self.db_path, 10)), 1)
+        self.assertIsNone(self.client.get("/health").json["last_error"])
 
     def test_daily_statistics_use_jst_boundaries_and_show_gaps(self):
         storage.insert(self.db_path, milliseconds("2024-02-28T14:59:00+00:00"), 10, 40)

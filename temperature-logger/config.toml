@@ -15,3 +15,12 @@ max_points = 300
 
 [storage]
 path = "data/readings.db"
+
+[notification]
+# Also requires NTFY_URL and NTFY_TOKEN in .env.
+enabled = true
+interval_seconds = 1800
+dashboard_url = "https://temp.pwll.dev"
+sensor_failure_threshold = 5
+storage_failure_threshold = 3
+recovery_threshold = 3
