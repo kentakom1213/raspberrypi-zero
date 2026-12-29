@@ -10,6 +10,7 @@ from flask import Flask, jsonify, request
 from sensor_dht22 import DHT22Reader
 
 import storage
+from notifications import Reading, create_worker
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 JST = ZoneInfo("Asia/Tokyo")
@@ -48,14 +49,22 @@ def jst_string(measured_at_ms):
     )
 
 
-def measurement_loop():
+def measurement_loop(notifier=None):
     global latest_data
     next_read = time.monotonic()
     while True:
+        sensor_ok = False
+        storage_ok = None
+        reading = None
         try:
             temperature, humidity = sensor.read()
+            storage.validate_values(temperature, humidity)
+            sensor_ok = True
+            storage_ok = False
             measured_at_ms = time.time_ns() // 1_000_000
             storage.insert(DB_PATH, measured_at_ms, temperature, humidity)
+            storage_ok = True
+            reading = Reading(measured_at_ms, temperature, humidity)
             with lock:
                 latest_data = {
                     "temperature": temperature,
@@ -69,6 +78,13 @@ def measurement_loop():
             with lock:
                 latest_data["last_error"] = message
             print(f"error: {message}", flush=True)
+
+        if notifier is not None:
+            try:
+                notifier.observe(sensor_ok, storage_ok, reading)
+            except Exception:
+                # Notifications must never interrupt measurement or persistence.
+                print("ntfy: failed to update notification state", flush=True)
 
         next_read += MEASUREMENT_INTERVAL_SECONDS
         time.sleep(max(0, next_read - time.monotonic()))
@@ -209,15 +225,28 @@ def stats_json():
 def start_background_measurement():
     storage.initialize(DB_PATH)
     rows = storage.latest(DB_PATH, 1)
+    initial_reading = None
     if rows:
         row = rows[-1]
+        initial_reading = Reading(
+            row["measured_at_ms"], row["temperature"], row["humidity"]
+        )
         with lock:
             latest_data.update(
                 temperature=row["temperature"],
                 humidity=row["humidity"],
                 sent_at=jst_string(row["measured_at_ms"]),
             )
-    thread = threading.Thread(target=measurement_loop, daemon=True)
+    notifier = create_worker(
+        config.get("notification", {}), MEASUREMENT_INTERVAL_SECONDS, initial_reading
+    )
+    if notifier is not None:
+        try:
+            notifier.start()
+        except Exception:
+            print("ntfy: publisher could not start; disabled", flush=True)
+            notifier = None
+    thread = threading.Thread(target=measurement_loop, args=(notifier,), daemon=True)
     thread.start()
 
 

@@ -1,8 +1,35 @@
 # temperature-logger
 
-Python 3.11 以上の 32 bit Raspberry Pi OS で動作します．SQLite は Python 標準ライブラリの `sqlite3` を使います．DB は既定で `data/readings.db` に作成し，測定データを自動削除しません．測定値を約 60 秒ごとに SQLite に記録し，外部サービスへの送信は行いません．測定間隔は `config.toml` の `[measurement].interval_seconds` で設定します（旧 `[sender]` も利用できます）．Ambient の認証情報やインターネット接続は測定・保存に不要です．既存の `.env` にある Ambient 関連の2変数は削除できますが，他の設定は残してください．
+Python 3.11 以上の 32 bit Raspberry Pi OS で動作します．SQLite は Python 標準ライブラリの `sqlite3` を使います．DB は既定で `data/readings.db` に作成し，測定データを自動削除しません．測定値を約 60 秒ごとに SQLite に記録します．任意で ntfy に定期報告と障害通知を送信できます．測定間隔は `config.toml` の `[measurement].interval_seconds` で設定します（旧 `[sender]` も利用できます）．Ambient の認証情報やインターネット接続は測定・保存に不要です．既存の `.env` にある Ambient 関連の2変数は削除できますが，他の設定は残してください．
 
 既存 DB の `ambient_sent_at_ms` カラムと過去の値は互換性のため保持し，未送信用インデックスだけを通常起動時に削除します．未送信だった測定データも削除せず，再送しません．
+
+## ntfy 通知（任意）
+
+通知を有効にするには，`.env` にトピックまで含む `NTFY_URL` と，そのトピックに書き込み権限を持つ `NTFY_TOKEN` を設定します（既存の `.env` は上書きしないでください）．例えば：
+
+```dotenv
+NTFY_URL=http://<ntfy-server>:2586/raspi-zero
+NTFY_TOKEN=<write-only-token>
+```
+
+`.env` は Git の管理対象外です．ファイルの権限は `chmod 600 .env` とし，信頼できる LAN 内で HTTP を使用してください（トークンは通信上暗号化されません）．HTTPS の URL も利用できます．URL またはトークンが未設定の場合，あるいは `config.toml` の `[notification].enabled` が `false` の場合，通知は無効になり，測定・SQLite 保存・API は通常どおり動作します．
+
+| 通知 | 優先度 | 条件 |
+| --- | --- | --- |
+| 起動 | `low` | ロガー起動時 |
+| 定期報告 | `low` | 既定で毎時00分・30分（JST，夜間も継続） |
+| センサー異常 | `high` | 既定で5回連続の測定失敗 |
+| 記録異常 | `high` | 既定で3回連続の SQLite 保存失敗 |
+| 復旧 | `default` | 異常後，対象の処理が既定で3回連続成功 |
+
+定期報告は `🍃 23.5°C　💧 52.4%` というタイトルと `12:30 測定` という本文で，気温と湿度に応じて絵文字を変えます．直近の測定・保存に失敗した場合や，最終正常測定から測定間隔の3倍以上経過している場合は，取得できない旨と最終正常測定を明示します．`Sequence-ID: temperature-status` で定期通知を更新し，タップすると既定で `https://temp.pwll.dev` が開きます．温湿度の値自体による警告は行いません．
+
+絵文字の区間は下限を含み上限を含みません．気温は 5°C 未満 🥶，5〜15°C ❄️，15〜20°C 🌥️，20〜26°C 🍃，26〜30°C ☀️，30〜35°C 🥵，35°C 以上 🔥．湿度は 30% 未満 🐪，30〜40% 🌵，40〜60% 💧，60〜80% 💦，80% 以上 🌊 です．
+
+`[notification]` の `interval_seconds`（既定1800），`dashboard_url`，`sensor_failure_threshold`，`storage_failure_threshold`，`recovery_threshold` で設定を変更できます．計測ループから独立した1本のワーカースレッドで送信し，タイムアウトは5秒です．定期報告の再送・過去分の一括送信はなく，障害・復旧通知のみ一時的な通信エラー時に最大1回再試行します．送信エラーはログに記録し，`/health` の測定・記録エラーには混ぜません．
+
+設定を反映するには `temperature-logger.service` を再起動してください．起動通知と次の定期報告を受信できることを確認します．
 
 ## CSV から初期 DB を作る
 
@@ -17,7 +44,7 @@ python3 import_csv.py --timezone Asia/Tokyo --output /path/to/readings-import.db
 
 ## API
 
-Raspberry Pi は測定・SQLite 保存と Flask API 専用です．Cloudflare Tunnel が同じ Pi 上で動作し，Workers VPC Service の接続先は `127.0.0.1:8000` とします．従来の Flask HTTP 公開ホスト名が残っていれば Cloudflare Dashboard で削除してください（SSH の Access/Tunnel は維持）．公開画面は `temp.pwll.dev` の Workers が配信します．Pi に変更をデプロイする際は `temperature-logger.service` の再起動後に `/health` と Workers 経由の画面を確認してください．
+Raspberry Pi は測定・SQLite 保存と Flask API を担当し，設定時には ntfy 通知も送信します．Cloudflare Tunnel が同じ Pi 上で動作し，Workers VPC Service の接続先は `127.0.0.1:8000` とします．従来の Flask HTTP 公開ホスト名が残っていれば Cloudflare Dashboard で削除してください（SSH の Access/Tunnel は維持）．公開画面は `temp.pwll.dev` の Workers が配信します．Pi に変更をデプロイする際は `temperature-logger.service` の再起動後に `/health` と Workers 経由の画面を確認してください．
 
 
 既存の `GET /health` は `temperature`，`humidity`，`sent_at`，`last_error` を返します．`sent_at` は互換性のため名前を維持し，最終測定時刻を表します．Web UI もこれを最終測定として表示します．`last_error` は測定または SQLite 保存の失敗のみを表します．
