@@ -14,7 +14,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from zoneinfo import ZoneInfo
 
 from environment_alerts import (
-    BoundaryRateLimiter, EnvironmentAlert, EnvironmentDetector, crossing_label,
+    ChangeRateLimiter, EnvironmentAlert, EnvironmentDetector, change_label,
 )
 
 
@@ -112,37 +112,29 @@ class Notice:
     log_label: str = "notification"
 
 
-def format_boundaries(boundaries, unit):
-    if len(boundaries) > 3:
-        return f"{boundaries[0]:g}{unit}〜{boundaries[-1]:g}{unit}（{len(boundaries)}境界）"
-    return " / ".join(f"{boundary:g}{unit}" for boundary in boundaries)
-
-
 def environment_notice(alert, priorities):
-    combined = len(alert.crossings) > 1
     titles, bodies, levels = [], [], []
-    for crossing in alert.crossings:
-        arrow = "📈" if crossing.rising else "📉"
-        if crossing.metric == "temperature":
-            label = "気温"
-            direction = "上昇" if crossing.rising else "下降"
-            title = f"{arrow} {crossing.value:.1f}°C"
-            if not combined:
-                title = f"{arrow} {label}{direction}　{crossing.value:.1f}°C"
-            boundaries = format_boundaries(crossing.boundaries, "°C")
+    for change in alert.changes:
+        arrow = "📈" if change.rising else "📉"
+        sign = "＋" if change.rising else "−"
+        if change.metric == "temperature":
+            label, unit = "気温", "°C"
+            title = f"{arrow} {change.value:.1f}{unit}"
             priority = priorities.temperature_alert
         else:
-            label = "不快指数"
-            title = f"{arrow} {label}　{crossing.value:.1f}"
-            boundaries = format_boundaries(crossing.boundaries, "")
+            label, unit = "不快指数", ""
+            title = f"{arrow} {label} {change.value:.1f}"
             priority = priorities.discomfort_alert
-        titles.append(title)
-        bodies.append(f"{label}境界：{boundaries}")
+        titles.append(f"{title}（{sign}{abs(change.delta):.1f}{unit}）")
+        bodies.append(
+            f"{label}中央値：{change.previous_median:.1f}{unit} → "
+            f"{change.recent_median:.1f}{unit}"
+        )
         levels.append(priority)
     return Notice(
         "　".join(titles), "\n".join(bodies), max(levels, key=PRIORITY_NAMES.index),
         retry=True,
-        log_label="alert " + "; ".join(map(crossing_label, alert.crossings)),
+        log_label="alert " + "; ".join(map(change_label, alert.changes)),
     )
 
 
@@ -252,7 +244,7 @@ class NotificationWorker:
         self.client = client
         self.priorities = priorities or NotificationPriorities()
         self.environment_detector = environment_detector
-        self.environment_rate_limit = BoundaryRateLimiter()
+        self.environment_rate_limit = ChangeRateLimiter()
         self.interval_seconds = interval_seconds
         self.max_age_seconds = 3 * measurement_interval_seconds
         self.sensor = FailureMonitor(sensor_failure_threshold, recovery_threshold)
@@ -293,7 +285,7 @@ class NotificationWorker:
 
     def _enqueue(self, notice):
         label = (
-            "alert " + "; ".join(map(crossing_label, notice.crossings))
+            "alert " + "; ".join(map(change_label, notice.changes))
             if isinstance(notice, EnvironmentAlert) else notice.log_label
         )
         print(f"ntfy: detected {label}", flush=True)
