@@ -32,3 +32,20 @@ startup = "low"
 sensor_failure = "high"
 storage_failure = "high"
 recovery = "default"
+temperature_alert = "default"
+discomfort_alert = "default"
+
+[notification.temperature_alert]
+enabled = true
+step = 5.0
+hysteresis = 0.5
+duration_seconds = 300
+max_per_boundary_per_hour = 3
+
+[notification.discomfort_alert]
+enabled = true
+step = 5.0
+min_threshold = 70.0
+hysteresis = 1.0
+duration_seconds = 300
+max_per_boundary_per_hour = 3

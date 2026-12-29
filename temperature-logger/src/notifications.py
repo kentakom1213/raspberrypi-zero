@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
+from environment_alerts import BoundaryRateLimiter, EnvironmentAlert, EnvironmentDetector
+
 
 JST = ZoneInfo("Asia/Tokyo")
 STATUS_ID = "temperature-status"
@@ -41,6 +43,8 @@ class NotificationPriorities:
     sensor_failure: str = "high"
     storage_failure: str = "high"
     recovery: str = "default"
+    temperature_alert: str = "default"
+    discomfort_alert: str = "default"
 
     @classmethod
     def from_config(cls, values):
@@ -103,6 +107,39 @@ class Notice:
     priority: str
     sequence_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     retry: bool = False
+
+
+def format_boundaries(boundaries, unit):
+    if len(boundaries) > 3:
+        return f"{boundaries[0]:g}{unit}〜{boundaries[-1]:g}{unit}（{len(boundaries)}境界）"
+    return " / ".join(f"{boundary:g}{unit}" for boundary in boundaries)
+
+
+def environment_notice(alert, priorities):
+    combined = len(alert.crossings) > 1
+    titles, bodies, levels = [], [], []
+    for crossing in alert.crossings:
+        arrow = "📈" if crossing.rising else "📉"
+        if crossing.metric == "temperature":
+            label = "気温"
+            direction = "上昇" if crossing.rising else "下降"
+            title = f"{arrow} {crossing.value:.1f}°C"
+            if not combined:
+                title = f"{arrow} {label}{direction}　{crossing.value:.1f}°C"
+            boundaries = format_boundaries(crossing.boundaries, "°C")
+            priority = priorities.temperature_alert
+        else:
+            label = "不快指数"
+            title = f"{arrow} {label}　{crossing.value:.1f}"
+            boundaries = format_boundaries(crossing.boundaries, "")
+            priority = priorities.discomfort_alert
+        titles.append(title)
+        bodies.append(f"{label}境界：{boundaries}")
+        levels.append(priority)
+    return Notice(
+        "　".join(titles), "\n".join(bodies), max(levels, key=PRIORITY_NAMES.index),
+        retry=True,
+    )
 
 
 def periodic_notice(reading, latest_ok, now, max_age_seconds, priority="low"):
@@ -206,10 +243,12 @@ class NotificationWorker:
     def __init__(
         self, client, interval_seconds, measurement_interval_seconds,
         sensor_failure_threshold, storage_failure_threshold, recovery_threshold,
-        initial_reading=None, priorities=None,
+        initial_reading=None, priorities=None, environment_detector=None,
     ):
         self.client = client
         self.priorities = priorities or NotificationPriorities()
+        self.environment_detector = environment_detector
+        self.environment_rate_limit = BoundaryRateLimiter()
         self.interval_seconds = interval_seconds
         self.max_age_seconds = 3 * measurement_interval_seconds
         self.sensor = FailureMonitor(sensor_failure_threshold, recovery_threshold)
@@ -236,6 +275,9 @@ class NotificationWorker:
             )
         else:
             return
+        self._enqueue(notice)
+
+    def _enqueue(self, notice):
         try:
             self.events.put_nowait(notice)
             self.wake.set()
@@ -262,6 +304,11 @@ class NotificationWorker:
                     "記録", self.storage.observe(storage_ok), self.priorities.storage_failure
                 )
 
+            if self.environment_detector is not None:
+                alert = self.environment_detector.observe(reading, time.monotonic())
+                if alert is not None:
+                    self._enqueue(alert)
+
     def status(self, now):
         with self.lock:
             return periodic_notice(
@@ -286,6 +333,14 @@ class NotificationWorker:
                 print(f"ntfy: publish failed ({type(error).__name__})", flush=True)
             if notice.retry and attempt == 0:
                 time.sleep(1)
+
+    def _publish_event(self, event):
+        if isinstance(event, EnvironmentAlert):
+            event = self.environment_rate_limit.admit(event, time.monotonic())
+            if event is None:
+                return
+            event = environment_notice(event, self.priorities)
+        self._send(event)
 
     def _run(self):
         next_report = next_report_at(time.time(), self.interval_seconds)
@@ -322,7 +377,7 @@ class NotificationWorker:
             except queue.Empty:
                 self.wake.wait(timeout=min(60, next_report - now))
                 continue
-            self._send(notice)
+            self._publish_event(notice)
 
 
 def create_worker(config, measurement_interval_seconds, initial_reading=None, environ=None):
@@ -360,6 +415,9 @@ def create_worker(config, measurement_interval_seconds, initial_reading=None, en
             NtfyClient(url, token, click_url), interval, measurement_interval_seconds,
             sensor_threshold, storage_threshold, recovery_threshold, initial_reading,
             priorities=NotificationPriorities.from_config(config.get("priority", {})),
+            environment_detector=EnvironmentDetector.from_config(
+                config, measurement_interval_seconds
+            ),
         )
     except Exception:
         print("ntfy: invalid notification config; disabled", flush=True)
