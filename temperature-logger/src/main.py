@@ -1,11 +1,9 @@
-import os
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import requests
 import tomllib
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
@@ -20,12 +18,12 @@ load_dotenv(ROOT_DIR / ".env")
 with open(ROOT_DIR / "config.toml", "rb") as f:
     config = tomllib.load(f)
 
-AMBIENT_CHANNEL_ID = os.environ["AMBIENT_CHANNEL_ID"]
-AMBIENT_WRITE_KEY = os.environ["AMBIENT_WRITE_KEY"]
 DHT_PIN = config["dht22"].get("pin", "D4")
 DHT_RETRIES = int(config["dht22"].get("retries", 3))
 DHT_RETRY_DELAY_SECONDS = float(config["dht22"].get("retry_delay_seconds", 3.0))
-SEND_INTERVAL_SECONDS = int(config["sender"].get("interval_seconds", 60))
+MEASUREMENT_INTERVAL_SECONDS = int(
+    config.get("measurement", config.get("sender", {})).get("interval_seconds", 60)
+)
 SERVER_HOST = config["server"].get("host", "0.0.0.0")
 SERVER_PORT = int(config["server"].get("port", 8000))
 MAX_READINGS = int(config.get("chart", {}).get("max_points", 300))
@@ -50,33 +48,7 @@ def jst_string(measured_at_ms):
     )
 
 
-def send_to_ambient(rows):
-    url = f"https://ambidata.io/api/v2/channels/{AMBIENT_CHANNEL_ID}/dataarray"
-    payload = {
-        "writeKey": AMBIENT_WRITE_KEY,
-        "data": [
-            {
-                "created": row["measured_at_ms"],
-                "d1": row["temperature"],
-                "d2": row["humidity"],
-            }
-            for row in rows
-        ],
-    }
-    response = requests.post(url, json=payload, timeout=(3, 5))
-    response.raise_for_status()
-
-
-def send_pending():
-    rows = storage.pending(DB_PATH)
-    if not rows:
-        return
-    send_to_ambient(rows)
-    storage.mark_sent(DB_PATH, [row["id"] for row in rows], time.time_ns() // 1_000_000)
-    print(f"sent to Ambient: {len(rows)} readings", flush=True)
-
-
-def sender_loop():
+def measurement_loop():
     global latest_data
     next_read = time.monotonic()
     while True:
@@ -98,15 +70,7 @@ def sender_loop():
                 latest_data["last_error"] = message
             print(f"error: {message}", flush=True)
 
-        try:
-            send_pending()
-        except Exception as error:
-            message = f"Ambient send failed: {error}"
-            with lock:
-                latest_data["last_error"] = message
-            print(f"error: {message}", flush=True)
-
-        next_read += SEND_INTERVAL_SECONDS
+        next_read += MEASUREMENT_INTERVAL_SECONDS
         time.sleep(max(0, next_read - time.monotonic()))
 
 
@@ -242,7 +206,7 @@ def stats_json():
     return jsonify(result)
 
 
-def start_background_sender():
+def start_background_measurement():
     storage.initialize(DB_PATH)
     rows = storage.latest(DB_PATH, 1)
     if rows:
@@ -253,10 +217,10 @@ def start_background_sender():
                 humidity=row["humidity"],
                 sent_at=jst_string(row["measured_at_ms"]),
             )
-    thread = threading.Thread(target=sender_loop, daemon=True)
+    thread = threading.Thread(target=measurement_loop, daemon=True)
     thread.start()
 
 
 if __name__ == "__main__":
-    start_background_sender()
+    start_background_measurement()
     app.run(host=SERVER_HOST, port=SERVER_PORT, debug=False, use_reloader=False)

@@ -1,8 +1,8 @@
 # temperature-logger
 
-Python 3.11 以上の 32 bit Raspberry Pi OS で動作します．SQLite は Python 標準ライブラリの `sqlite3` を使います．既存の `.env` と DHT22 設定はそのまま使います．DB は既定で `data/readings.db` に作成し，測定データを自動削除しません．測定値を約 60 秒ごとに先に DB へ確定してから Ambient へ送信します．送信に失敗した行は次回以降に再送します．
+Python 3.11 以上の 32 bit Raspberry Pi OS で動作します．SQLite は Python 標準ライブラリの `sqlite3` を使います．DB は既定で `data/readings.db` に作成し，測定データを自動削除しません．測定値を約 60 秒ごとに SQLite に記録し，外部サービスへの送信は行いません．測定間隔は `config.toml` の `[measurement].interval_seconds` で設定します（旧 `[sender]` も利用できます）．Ambient の認証情報やインターネット接続は測定・保存に不要です．既存の `.env` にある Ambient 関連の2変数は削除できますが，他の設定は残してください．
 
-Ambient への再送には [公式の一括送信 API](https://ambidata.io/blog/2016/07/08/second/) を使い，測定時刻を Unix ミリ秒で指定します．[公式の制限](https://ambidata.io/refs/spec/) により，チャネルあたり送信間隔は最低 5 秒，登録件数は 1 日 3,000 件です．長い通信障害の後は未送信件数が残る場合があります．応答を受けてから DB に送信済みを記録するため，その間にプロセスが停止すると同じ行を再送する可能性があります．
+既存 DB の `ambient_sent_at_ms` カラムと過去の値は互換性のため保持し，未送信用インデックスだけを通常起動時に削除します．未送信だった測定データも削除せず，再送しません．
 
 ## CSV から初期 DB を作る
 
@@ -13,14 +13,14 @@ cd temperature-logger
 python3 import_csv.py --timezone Asia/Tokyo --output /path/to/readings-import.db /path/to/data*.csv > /path/to/import-report.json
 ```
 
-指定した CSV を直接読み，1 つの DB を作ります．同じ時刻・気温・湿度の組を重複と見なし，取り込んだ行は Ambient 送信済みとして記録します．不正行は飛ばし，ファイル名・行番号・理由・元の値を JSON に記録します．レポートにはファイルごとの読み込み・登録・重複・不正件数，合計，最古・最新日時，`integrity_check` が含まれます．日次・時間別集計も SQL で作成します．出力 DB が既にある場合は失敗し，上書きしません．
+指定した CSV を直接読み，1 つの DB を作ります．同じ時刻・気温・湿度の組を重複と見なし，過去の Ambient CSV との互換性のため，取り込んだ行の旧送信時刻カラムには測定時刻を記録します（外部送信は行いません）．不正行は飛ばし，ファイル名・行番号・理由・元の値を JSON に記録します．レポートにはファイルごとの読み込み・登録・重複・不正件数，合計，最古・最新日時，`integrity_check` が含まれます．日次・時間別集計も SQL で作成します．出力 DB が既にある場合は失敗し，上書きしません．
 
 ## API
 
-Raspberry Pi は測定・Ambient 送信と Flask API 専用です．Cloudflare Tunnel が同じ Pi 上で動作し，Workers VPC Service の接続先は `127.0.0.1:8000` とします．従来の Flask HTTP 公開ホスト名が残っていれば Cloudflare Dashboard で削除してください（SSH の Access/Tunnel は維持）．公開画面は `temp.pwll.dev` の Workers が配信します．Pi に変更をデプロイする際は `temperature-logger.service` の再起動後に `/health` と Workers 経由の画面を確認してください．
+Raspberry Pi は測定・SQLite 保存と Flask API 専用です．Cloudflare Tunnel が同じ Pi 上で動作し，Workers VPC Service の接続先は `127.0.0.1:8000` とします．従来の Flask HTTP 公開ホスト名が残っていれば Cloudflare Dashboard で削除してください（SSH の Access/Tunnel は維持）．公開画面は `temp.pwll.dev` の Workers が配信します．Pi に変更をデプロイする際は `temperature-logger.service` の再起動後に `/health` と Workers 経由の画面を確認してください．
 
 
-既存の `GET /health` は `temperature`，`humidity`，`sent_at`，`last_error` を返します．`sent_at` は互換性のため名前を維持し，最終測定時刻を表します．Web UI もこれを最終測定として表示します．
+既存の `GET /health` は `temperature`，`humidity`，`sent_at`，`last_error` を返します．`sent_at` は互換性のため名前を維持し，最終測定時刻を表します．Web UI もこれを最終測定として表示します．`last_error` は測定または SQLite 保存の失敗のみを表します．
 
 `GET /api/readings` は従来どおり，直近 `chart.max_points` 件の `time`，`temperature`，`humidity` の配列を時刻順に返します．期間検索では `start_ms` 以上，`end_ms` 未満の Unix ミリ秒を指定します．返却行には `measured_at_ms` も含みます．`limit` の既定値は 1,000，最大は 10,000 件です．
 
@@ -66,7 +66,7 @@ cd /home/powell/raspberrypi-zero/temperature-logger
 1. Pi の Git 状態，サービス，DB 件数を確認します．稼働中に Python 標準の `sqlite3.Connection.backup()` で一意な名前のバックアップを作り，バックアップの `integrity_check` を確認します．単純なファイルコピーは WAL の未反映データを落とすため使いません．
 2. `temperature-logger.service` を停止し，停止を確認します．停止直後にもバックアップを取り，停止直前までの測定値を保全します．
 3. Pi で `git pull --ff-only origin main` し，必要なら `rebuild_daily_stats.py`，続けて `rebuild_hourly_stats.py` を実行します．両方の `--check` が成功し，DB 件数と `integrity_check` が正常であることを確かめます．
-4. サービスを起動し，`/health`，`/api/readings`，`/api/stats`，新しい測定と Ambient 送信を確認します．
+4. サービスを起動し，`/health`，`/api/readings`，`/api/stats`，新しい測定と SQLite 保存を確認します．
 5. 再集計に失敗した場合，サービスを起動せず原因を調べます．トランザクションにより既存の `readings` と以前の集計は保持されます．旧コードに戻す場合は，サービス停止中に旧コミットへ一時的に切り替えてから起動します．旧コードは追加の `hourly_stats` を参照しません．DB 自体を復元する必要がある場合は，サービス停止中に停止後バックアップを `sqlite3.Connection.backup()` で一時 DB に複製し，整合性・WAL の状態を確認してから既存 DB と入れ替えます．
 
 ### 応答時間の測定

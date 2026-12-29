@@ -1,5 +1,6 @@
 import csv
 import os
+import socket
 import sys
 import tempfile
 import types
@@ -66,21 +67,21 @@ class PersistenceTests(TempDatabaseTest):
             ],
             [123, 84, 4],
         )
-        self.assertEqual(len(storage.pending(self.db_path)), 0)
+        self.assertEqual(len(storage.latest(self.db_path, 10)), 3)
         self.assertTrue(storage.validate_daily_stats(self.db_path)["ok"])
         self.assertTrue(storage.validate_hourly_stats(self.db_path)["ok"])
         with self.assertRaises(FileExistsError):
             import_files(paths, self.db_path, ZoneInfo("Asia/Tokyo"))
 
-    def test_live_readings_are_pending_and_grouped_in_jst(self):
+    def test_live_readings_are_saved_and_grouped_in_jst(self):
         storage.initialize(self.db_path)
         with storage.connect(self.db_path) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 2)
         midnight_jst = 1780239600000  # 2026-06-01 00:00 JST
-        first = storage.insert(self.db_path, midnight_jst + 1800000, 20.0, 50.0)
+        storage.insert(self.db_path, midnight_jst + 1800000, 20.0, 50.0)
         storage.insert(self.db_path, midnight_jst + 5400000, 22.0, 60.0)
-        self.assertEqual(len(storage.pending(self.db_path)), 2)
+        self.assertEqual(len(storage.latest(self.db_path, 10)), 2)
         self.assertEqual(
             storage.summary(self.db_path, midnight_jst, midnight_jst + 7200000)[
                 "temperature_avg"
@@ -94,8 +95,35 @@ class PersistenceTests(TempDatabaseTest):
             [row["bucket_start_ms"] for row in buckets],
             [midnight_jst, midnight_jst + 3600000],
         )
-        storage.mark_sent(self.db_path, [first], midnight_jst + 7200000)
-        self.assertEqual(len(storage.pending(self.db_path)), 1)
+        self.assertTrue(storage.validate_daily_stats(self.db_path)["ok"])
+        self.assertTrue(storage.validate_hourly_stats(self.db_path)["ok"])
+
+    def test_initialize_preserves_legacy_readings_and_removes_pending_index(self):
+        storage.initialize(self.db_path)
+        first = storage.insert(self.db_path, 1780249200000, 20, 50)
+        storage.insert(self.db_path, 1780249260000, 21, 51)
+        with storage.connect(self.db_path) as db:
+            db.execute(
+                "UPDATE readings SET ambient_sent_at_ms = ? WHERE id = ?",
+                (1780249300000, first),
+            )
+            db.execute(
+                "CREATE INDEX readings_pending ON readings(id) "
+                "WHERE ambient_sent_at_ms IS NULL"
+            )
+        storage.initialize(self.db_path)
+        storage.initialize(self.db_path)
+        with storage.connect(self.db_path) as db:
+            rows = db.execute(
+                "SELECT ambient_sent_at_ms FROM readings ORDER BY id"
+            ).fetchall()
+            self.assertEqual([row[0] for row in rows], [1780249300000, None])
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'readings_pending'"
+            ).fetchone())
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertTrue(storage.validate_daily_stats(self.db_path)["ok"])
+        self.assertTrue(storage.validate_hourly_stats(self.db_path)["ok"])
 
 
 class ApiTests(TempDatabaseTest):
@@ -105,12 +133,13 @@ class ApiTests(TempDatabaseTest):
             import flask  # noqa: F401
         except ImportError:
             self.skipTest("Flask is required for API tests")
-        os.environ["AMBIENT_CHANNEL_ID"] = "test-channel"
-        os.environ["AMBIENT_WRITE_KEY"] = "test-key"
         sys.modules.setdefault(
             "dotenv", types.SimpleNamespace(load_dotenv=lambda *args: None)
         )
-        import main
+        with patch.dict(os.environ):
+            os.environ.pop("AMBIENT_CHANNEL_ID", None)
+            os.environ.pop("AMBIENT_WRITE_KEY", None)
+            import main
 
         self.main = main
         self.main.DB_PATH = self.db_path
@@ -142,20 +171,37 @@ class ApiTests(TempDatabaseTest):
             {"temperature", "humidity", "sent_at", "last_error"},
         )
 
-    def test_failed_ambient_send_can_be_retried(self):
-        storage.insert(self.db_path, 1780249200000, 20.0, 50.0)
-        with patch.object(self.main.requests, "post", side_effect=OSError("offline")):
-            with self.assertRaises(OSError):
-                self.main.send_pending()
-        self.assertEqual(len(storage.pending(self.db_path)), 1)
+    def test_measurement_and_storage_work_without_network(self):
+        with (
+            patch.object(self.main.sensor, "read", return_value=(20.0, 50.0)),
+            patch.object(self.main.time, "sleep", side_effect=StopIteration),
+            patch.object(socket.socket, "connect", side_effect=OSError("offline")) as connect,
+        ):
+            with self.assertRaises(StopIteration):
+                self.main.measurement_loop()
+        connect.assert_not_called()
+        rows = storage.latest(self.db_path, 10)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["temperature"], rows[0]["humidity"]), (20.0, 50.0))
+        health = self.client.get("/health").json
+        self.assertEqual(health["temperature"], 20.0)
+        self.assertIsNotNone(health["sent_at"])
+        self.assertIsNone(health["last_error"])
         self.assertTrue(storage.validate_daily_stats(self.db_path)["ok"])
-        response = types.SimpleNamespace(raise_for_status=lambda: None)
-        with patch.object(self.main.requests, "post", return_value=response) as post:
-            self.main.send_pending()
-        self.assertEqual(
-            post.call_args.kwargs["json"]["data"][0]["created"], 1780249200000
-        )
-        self.assertEqual(len(storage.pending(self.db_path)), 0)
+        self.assertTrue(storage.validate_hourly_stats(self.db_path)["ok"])
+
+    def test_measurement_failure_preserves_last_successful_values(self):
+        with (
+            patch.object(self.main.sensor, "read", side_effect=[(20.0, 50.0), OSError("sensor failed")]),
+            patch.object(self.main.time, "sleep", side_effect=[None, StopIteration]),
+        ):
+            with self.assertRaises(StopIteration):
+                self.main.measurement_loop()
+        self.assertEqual(len(storage.latest(self.db_path, 10)), 1)
+        health = self.client.get("/health").json
+        self.assertEqual(health["temperature"], 20.0)
+        self.assertIsNotNone(health["sent_at"])
+        self.assertIn("sensor failed", health["last_error"])
 
     def test_daily_statistics_use_jst_boundaries_and_show_gaps(self):
         storage.insert(self.db_path, milliseconds("2024-02-28T14:59:00+00:00"), 10, 40)

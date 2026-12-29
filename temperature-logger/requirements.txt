@@ -1,5 +1,4 @@
 Flask
-requests
 adafruit-circuitpython-dht
 adafruit-blinka
 python-dotenv
