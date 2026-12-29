@@ -156,6 +156,7 @@ th { color: var(--muted); }
 body:has(.monitor-page) { background: #f3f6f9; }
 .monitor-page {
   color-scheme: light;
+  color: var(--ink);
   --ink: #172438; --muted: #536376; --line: #dce5ed;
   --surface: #fff; --background: #f3f6f9;
   --temperature: #1767ca; --humidity: #218348; --accent: #e4effd;
