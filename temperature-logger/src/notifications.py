@@ -69,7 +69,7 @@ class NotificationPriorities:
 
 def temperature_emoji(value):
     for bound, emoji in (
-        (5, "🥶"), (15, "❄️"), (20, "🌥️"), (26, "🍃"),
+        (5, "🥶"), (15, "❄️"), (20, "🌬️"), (26, "🍃"),
         (30, "☀️"), (35, "🥵"),
     ):
         if value < bound:
