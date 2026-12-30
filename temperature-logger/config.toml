@@ -37,8 +37,10 @@ discomfort_alert = "default"
 
 [notification.temperature_alert]
 enabled = true
-window_seconds = 300
+window_seconds = 900
 threshold = 3.0
+rearm_threshold = 1.0
+min_samples = 10
 max_per_hour = 3
 
 [notification.discomfort_alert]
