@@ -112,15 +112,31 @@ class Notice:
     log_label: str = "notification"
 
 
+def format_temperature_delta(delta):
+    rounded = round(delta, 1)
+    sign = "−" if rounded < 0 else "+"
+    return f"{sign}{abs(rounded):.1f}°C"
+
+
+def temperature_trend(delta):
+    arrow = "➡️" if abs(delta) < 0.5 else ("📈" if delta > 0 else "📉")
+    return f"{arrow} {format_temperature_delta(delta)}"
+
+
 def environment_notice(alert, priorities):
     titles, bodies, levels = [], [], []
     for change in alert.changes:
         arrow = "📈" if change.rising else "📉"
         sign = "＋" if change.rising else "−"
         if change.metric == "temperature":
-            label, unit = "気温", "°C"
-            title = f"{arrow} {change.value:.1f}{unit}"
-            priority = priorities.temperature_alert
+            direction = "急上昇" if change.rising else "急低下"
+            titles.append(f"{arrow} 室温が{direction}しました")
+            current = f"{temperature_emoji(change.value)} {change.value:.1f}°C"
+            if alert.humidity is not None:
+                current += f"　{humidity_emoji(alert.humidity)} {alert.humidity:.1f}%"
+            bodies.append(f"{current}\n{format_temperature_delta(change.delta)}")
+            levels.append(priorities.temperature_alert)
+            continue
         else:
             label, unit = "不快指数", ""
             title = f"{arrow} {label} {change.value:.1f}"
@@ -138,14 +154,14 @@ def environment_notice(alert, priorities):
     )
 
 
-def periodic_notice(reading, latest_ok, now, max_age_seconds, priority="low"):
+def periodic_notice(reading, latest_ok, now, max_age_seconds, priority="low", delta=None):
     fresh = (
         reading is not None and latest_ok
         and 0 <= now - reading.measured_at_ms / 1000 < max_age_seconds
     )
     if fresh:
         title = reading.title
-        body = f"{reading.measured_at:%H:%M} 測定"
+        body = temperature_trend(delta) if delta is not None else f"{reading.measured_at:%H:%M}"
     else:
         title = "⚠️ 温湿度を取得できません"
         body = "正常な測定値がありません"
@@ -259,7 +275,8 @@ class NotificationWorker:
 
     def start(self):
         detector = self.environment_detector
-        temperature = detector is not None and detector.temperature is not None
+        temperature = (detector is not None and detector.temperature is not None
+                       and detector.temperature_alert_enabled)
         discomfort = detector is not None and detector.discomfort is not None
         print(
             f"ntfy: publisher started interval={self.interval_seconds}s "
@@ -320,11 +337,18 @@ class NotificationWorker:
                 if alert is not None:
                     self._enqueue(alert)
 
+    def _periodic_notice(self, now):
+        # Caller holds the lock: the trend and current reading share a snapshot.
+        delta = (self.environment_detector.temperature_delta
+                 if self.environment_detector is not None else None)
+        return periodic_notice(
+            self.reading, self.latest_ok, now, self.max_age_seconds,
+            self.priorities.periodic, delta,
+        )
+
     def status(self, now):
         with self.lock:
-            return periodic_notice(
-                self.reading, self.latest_ok, now, self.max_age_seconds, self.priorities.periodic
-            )
+            return self._periodic_notice(now)
 
     def _send(self, notice):
         # Retry transitions once, using the same ID to avoid duplicate entries
@@ -383,10 +407,7 @@ class NotificationWorker:
                     # Coalesce an initial report and scheduled report if both
                     # are due. Do not shift the normal wall-clock schedule.
                     self.initial_report_pending = False
-                    report = periodic_notice(
-                        self.reading, self.latest_ok, now, self.max_age_seconds,
-                        self.priorities.periodic
-                    )
+                    report = self._periodic_notice(now)
                 else:
                     report = None
             if report is not None:
