@@ -117,6 +117,44 @@ class WindowMonitorTests(unittest.TestCase):
                 self.assertIn("window reset temperature reason=measurement_gap", messages)
                 self.assertEqual(messages.count("window ready temperature"), 2)
 
+    def test_temperature_trend_warmup_and_tolerates_missing_samples(self):
+        detector = EnvironmentDetector.from_config({"discomfort_alert": {"enabled": False}}, 60)
+        for i in range(30):
+            detector.observe(None if i in (3, 20) else reading(20 if i <= 15 else 22), i * 60)
+            self.assertIsNone(detector.temperature_delta)
+        self.assertIsNone(detector.observe(reading(22), 1800))
+        self.assertEqual(detector.temperature_delta, 2)
+        detector.observe(None, 1860)
+        self.assertIsNone(detector.temperature_delta)
+
+    def test_temperature_hysteresis_prevents_repeated_events(self):
+        tracker = monitor(window_seconds=900, min_samples=10, rearm_threshold=1)
+        # Consecutive ramps produce median differences of 4.5, 2, then 4.5.
+        # The slower ramp never enters the neutral band, so it cannot rearm.
+        first = [20 + i * 0.3 for i in range(31)]
+        self.assertEqual(len(feed(tracker, first)), 1)
+        slower = [first[-1] + i * (2 / 15) for i in range(1, 31)]
+        self.assertEqual(feed(tracker, slower, start=31 * 60), [])
+        self.assertAlmostEqual(tracker.latest_change.delta, 2)
+        self.assertEqual(tracker.active, "up")
+        faster = [slower[-1] + i * 0.3 for i in range(1, 31)]
+        self.assertEqual(feed(tracker, faster, start=61 * 60), [])
+        self.assertAlmostEqual(tracker.latest_change.delta, 4.5)
+        self.assertEqual(feed(tracker, [faster[-1]] * 31, start=91 * 60), [])
+        self.assertIsNone(tracker.active)
+        events = feed(tracker, [faster[-1] - 4] * 16, start=122 * 60)
+        self.assertEqual(len(events), 1)
+        self.assertFalse(events[0].rising)
+
+    def test_temperature_trend_is_available_when_alert_is_disabled(self):
+        detector = EnvironmentDetector.from_config({
+            "temperature_alert": {"enabled": False},
+            "discomfort_alert": {"enabled": False},
+        }, 60)
+        for i in range(31):
+            self.assertIsNone(detector.observe(reading(20 if i <= 15 else 24), i * 60))
+        self.assertEqual(detector.temperature_delta, 4)
+
     def test_memory_is_bounded_after_many_samples(self):
         tracker = monitor()
         self.assertEqual(feed(tracker, [20] * 1000), [])
@@ -182,13 +220,15 @@ class EnvironmentIntegrationTests(unittest.TestCase):
                 "temperature_alert": {"step": 5, "hysteresis": 0.5, "duration_seconds": 300},
                 "discomfort_alert": {"min_threshold": 70, "max_per_boundary_per_hour": 3},
             }, 60)
-        self.assertEqual(detector.temperature.settings, AlertSettings())
+        self.assertEqual(detector.temperature.settings, AlertSettings(
+            window_seconds=900, rearm_threshold=1.0, min_samples=10
+        ))
         self.assertEqual(detector.discomfort.settings, AlertSettings(threshold=5))
         self.assertEqual(log.call_count, 2)
         self.assertIn("obsolete notification.temperature_alert", str(log.call_args_list))
 
     def test_same_observation_combined_and_priority(self):
-        detector = EnvironmentDetector.from_config({}, 60)
+        detector = EnvironmentDetector.from_config({"temperature_alert": {"window_seconds": 300}}, 60)
         # At a constant humidity of 100%, a 4°C rise exceeds both thresholds.
         events = []
         for i, t in enumerate([20] * 11 + [24] * 12):
@@ -201,9 +241,9 @@ class EnvironmentIntegrationTests(unittest.TestCase):
         notice = environment_notice(
             alert, NotificationPriorities(temperature_alert="low", discomfort_alert="high")
         )
-        self.assertIn("📈 24.0°C（＋4.0°C）", notice.title)
+        self.assertIn("📈 室温が急上昇しました", notice.title)
         self.assertIn("📈 不快指数", notice.title)
-        self.assertIn("気温中央値：20.0°C → 24.0°C", notice.body)
+        self.assertIn("🍃 24.0°C　🌊 100.0%\n+4.0°C", notice.body)
         self.assertIn("不快指数中央値：", notice.body)
         self.assertEqual(notice.priority, "high")
         self.assertNotEqual(notice.sequence_id, STATUS_ID)
@@ -229,9 +269,9 @@ class EnvironmentIntegrationTests(unittest.TestCase):
 
     def test_temperature_notice_shows_current_value_and_median_delta(self):
         c = Change("temperature", 16.8, 20.4, 17.3, 3)
-        notice = environment_notice(EnvironmentAlert((c,)), NotificationPriorities())
-        self.assertEqual(notice.title, "📉 16.8°C（−3.1°C）")
-        self.assertEqual(notice.body, "気温中央値：20.4°C → 17.3°C")
+        notice = environment_notice(EnvironmentAlert((c,), 16.8, 48.2), NotificationPriorities())
+        self.assertEqual(notice.title, "📉 室温が急低下しました")
+        self.assertEqual(notice.body, "🌬️ 16.8°C　💧 48.2%\n−3.1°C")
 
     def test_partially_suppressed_combined_notice_uses_remaining_priority(self):
         worker = create_worker({
@@ -249,6 +289,7 @@ class EnvironmentIntegrationTests(unittest.TestCase):
 
     def test_publisher_uses_configured_priority_and_click_header(self):
         worker = create_worker({
+            "temperature_alert": {"window_seconds": 300},
             "discomfort_alert": {"enabled": False},
             "priority": {"temperature_alert": "high"},
         }, 60, environ=ENV)
@@ -269,11 +310,11 @@ class EnvironmentIntegrationTests(unittest.TestCase):
         self.assertEqual(request.get_header("Priority"), "high")
         self.assertEqual(request.get_header("Click"), "https://temp.pwll.dev")
         self.assertNotEqual(request.get_header("Sequence-id"), STATUS_ID)
-        self.assertEqual(request.data.decode(), "気温中央値：20.0°C → 24.0°C")
+        self.assertEqual(request.data.decode(), "🍃 24.0°C　💦 60.0%\n+4.0°C")
 
     def test_suppression_consumes_edge_and_does_not_defer(self):
         worker = create_worker({
-            "temperature_alert": {"max_per_hour": 1},
+            "temperature_alert": {"max_per_hour": 1, "window_seconds": 300},
             "discomfort_alert": {"enabled": False},
         }, 60, environ=ENV)
         worker.client = Mock()
