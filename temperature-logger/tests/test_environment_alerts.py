@@ -129,14 +129,20 @@ class WindowMonitorTests(unittest.TestCase):
 
     def test_temperature_hysteresis_prevents_repeated_events(self):
         tracker = monitor(window_seconds=900, min_samples=10, rearm_threshold=1)
-        events = feed(tracker, [20] * 31 + [24] * 16)
-        self.assertEqual(len(events), 1)
+        # Consecutive ramps produce median differences of 4.5, 2, then 4.5.
+        # The slower ramp never enters the neutral band, so it cannot rearm.
+        first = [20 + i * 0.3 for i in range(31)]
+        self.assertEqual(len(feed(tracker, first)), 1)
+        slower = [first[-1] + i * (2 / 15) for i in range(1, 31)]
+        self.assertEqual(feed(tracker, slower, start=31 * 60), [])
+        self.assertAlmostEqual(tracker.latest_change.delta, 2)
         self.assertEqual(tracker.active, "up")
-        # Delta falls below 3 but remains above the rearm threshold.
-        tracker.active = "up"
-        self.assertEqual(feed(tracker, [24] * 15, start=47 * 60), [])
+        faster = [slower[-1] + i * 0.3 for i in range(1, 31)]
+        self.assertEqual(feed(tracker, faster, start=61 * 60), [])
+        self.assertAlmostEqual(tracker.latest_change.delta, 4.5)
+        self.assertEqual(feed(tracker, [faster[-1]] * 31, start=91 * 60), [])
         self.assertIsNone(tracker.active)
-        events = feed(tracker, [20] * 16, start=62 * 60)
+        events = feed(tracker, [faster[-1] - 4] * 16, start=122 * 60)
         self.assertEqual(len(events), 1)
         self.assertFalse(events[0].rising)
 
