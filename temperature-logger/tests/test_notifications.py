@@ -57,7 +57,7 @@ class NotificationTests(unittest.TestCase):
     def test_periodic_status_and_stale_values(self):
         notice = periodic_notice(READING, True, NOW, 180)
         self.assertEqual(notice.title, "🍃 23.5°C　💧 52.4%")
-        self.assertEqual(notice.body, "12:30 測定")
+        self.assertEqual(notice.body, "12:30")
         self.assertEqual(notice.priority, "low")
         self.assertEqual(notice.sequence_id, STATUS_ID)
         for reading, latest_ok, now in (
@@ -70,6 +70,33 @@ class NotificationTests(unittest.TestCase):
                 self.assertEqual(stale.sequence_id, STATUS_ID)
                 if reading is not None:
                     self.assertIn("最終正常測定: 01/01 12:30", stale.body)
+
+    def test_periodic_trend_format_and_stale_suppression(self):
+        for delta, expected in (
+            (-1.2, "📉 −1.2°C"), (1.2, "📈 +1.2°C"),
+            (0.1, "➡️ +0.1°C"), (-0.5, "📉 −0.5°C"),
+            (0.5, "📈 +0.5°C"), (-0.01, "➡️ +0.0°C"),
+        ):
+            with self.subTest(delta=delta):
+                notice = periodic_notice(READING, True, NOW, 180, delta=delta)
+                self.assertEqual(notice.body, expected)
+                self.assertEqual(notice.title, READING.title)
+                self.assertEqual(notice.sequence_id, STATUS_ID)
+        self.assertNotIn("📉", periodic_notice(
+            READING, False, NOW, 180, delta=-1.2
+        ).body)
+
+    def test_worker_periodic_uses_same_temperature_medians(self):
+        worker = create_worker({"discomfort_alert": {"enabled": False}}, 60, environ=ENV)
+        for i in range(31):
+            sample = Reading(int((NOW - (30 - i) * 60) * 1000),
+                             20 if i <= 15 else 21.2, 52.4)
+            with patch("notifications.time.monotonic", return_value=i * 60):
+                worker.observe(True, True, sample)
+        self.assertEqual(worker.status(NOW).body, "📈 +1.2°C")
+        self.assertTrue(worker.events.empty())
+        worker.observe(False, None, None)
+        self.assertNotIn("📈", worker.status(NOW).body)
 
     def test_schedule_aligned_and_skips_old_intervals(self):
         self.assertEqual(next_report_at(NOW - 1, 1800), NOW)
@@ -247,7 +274,7 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(len(notices), 2)
         self.assertIn("起動", notices[0].title)
         self.assertEqual(notices[1].sequence_id, STATUS_ID)
-        self.assertEqual(notices[1].body, "13:30 測定")
+        self.assertEqual(notices[1].body, "13:30")
         self.assertEqual(notices[1].title, "🍃 24.0°C　💧 55.0%")
 
     def test_first_success_reports_once_without_changing_schedule(self):
@@ -295,7 +322,7 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual([n.sequence_id for n in notices[1:]], [STATUS_ID, STATUS_ID])
         self.assertEqual([n.priority for n in notices[1:]], ["low", "low"])
         self.assertEqual([n.title for n in notices[1:]], [first.title, second.title])
-        self.assertEqual([n.body for n in notices[1:]], ["12:29 測定", "12:29 測定"])
+        self.assertEqual([n.body for n in notices[1:]], ["12:29", "12:29"])
 
     def test_auth_error_is_not_retried(self):
         client = Mock()
